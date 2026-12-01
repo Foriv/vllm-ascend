@@ -59,6 +59,7 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
+from vllm_ascend.quantization.hif4_activation import fake_quant_hif4_activation
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.utils import (
     _round_up,
@@ -412,7 +413,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.qk_rope_head_dim = getattr(getattr(vllm_indexer, "config", None), "index_rope_dim", qk_rope_head_dim)
         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
 
-        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
+        ascend_config = get_ascend_config()
+        self.simulate_hif4 = ascend_config.quantization_simulation_config.indexer_hif4 is True
+        if self.simulate_hif4 and (type(self) is not AscendSFAIndexerBackend or self.head_dim != 128):
+            raise ValueError("HiF4 simulation requires the base Kimi indexer backend with head_dim=128.")
+        self.enable_sparse_li_c8 = not self.simulate_hif4 and ascend_config.is_sparse_li_c8_layer(self.k_cache.prefix)
         if self.enable_sparse_li_c8:
             self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
                 get_current_vllm_config().attention_config.indexer_kv_dtype,
@@ -423,7 +428,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             elif self.c8_k_cache_dtype == torch.int8:
                 self.c8_k_scale_cache_dtype = torch.float16
 
-        self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(self.k_cache.prefix)
+        self.enable_sparse_li_c4 = not self.simulate_hif4 and ascend_config.is_sparse_li_c4_layer(self.k_cache.prefix)
         if self.enable_sparse_li_c4:
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
@@ -543,7 +548,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         return AscendSFAIndexerCacheSpec(**spec_fields)
 
     def process_weights_after_loading(self) -> None:
-        if not self.enable_sparse_li_quant:
+        if not (self.enable_sparse_li_quant or getattr(self, "simulate_hif4", False)):
             return
         if self.q_hadamard is None:
             hadamard = torch.tensor(scipy.linalg.hadamard(128), dtype=torch.bfloat16, device="npu")
@@ -753,7 +758,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         defer_scale_cast: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         k_li, indexer_weights = self._project_k(hidden_states, cos, sin, projected_kw=projected_kw)
-        if self.enable_sparse_li_quant:
+        if getattr(self, "simulate_hif4", False):
+            # Match Q's rotation, then persist only the dequantized BF16 values.
+            k_li = self._simulate_hif4_tensor(k_li)
+            k_li_scale = None
+        elif self.enable_sparse_li_quant:
             if quantize:
                 k_li, k_li_scale = self._quantize_li_tensor(k_li, defer_scale_cast=defer_scale_cast)
                 if self.enable_sparse_li_c8:
@@ -929,11 +938,17 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         q_li = self._project_q(hidden_states, q_c, cos, sin)
         q_li_scale = None
         q_li_shape_ori = None
-        if self.enable_sparse_li_quant:
+        if getattr(self, "simulate_hif4", False):
+            q_li = self._simulate_hif4_tensor(q_li)
+        elif self.enable_sparse_li_quant:
             q_li_shape_ori = q_li.shape
             q_li, q_li_scale = self._quantize_li_tensor(q_li)
 
         return q_li, q_li_scale, q_li_shape_ori
+
+    def _simulate_hif4_tensor(self, x: torch.Tensor) -> torch.Tensor:
+        assert self.q_hadamard is not None
+        return fake_quant_hif4_activation(x @ self.q_hadamard)
 
     def _forward_qk(
         self,
@@ -985,6 +1000,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         indexer_metadata: AscendSFAIndexerMetadata,
         compute_topk: bool,
     ) -> tuple[torch.npu.Stream | None, bool, bool]:
+        if getattr(self, "simulate_hif4", False):
+            # Native C8 fused writes and Q/K overlap would bypass the QDQ points.
+            return None, False, False
         # Quant-cache fuses K quantization with persistence. Q/K overlap can
         # accompany it, but needs a nonempty top-k query path; shared-top-k
         # layers still project and persist K without launching Q work.

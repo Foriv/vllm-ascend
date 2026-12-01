@@ -490,6 +490,35 @@ class SharedEngramConfig:
 
 
 @config(config=ConfigDict(frozen=True))
+class QuantizationSimulationConfig:
+    """Opt-in numerical simulation, independent of native cache dtypes."""
+
+    hif4_weights: bool = False
+    indexer_hif4: bool = False
+
+    def validate_runtime(self, vc: VllmConfig) -> None:
+        if not (self.hif4_weights or self.indexer_hif4):
+            return
+        if not is_950() or str(vc.model_config.dtype) != "torch.bfloat16":
+            raise ValueError("HiF4 simulation currently requires Ascend 950 and model dtype bfloat16.")
+        if not vc.model_config.enforce_eager:
+            raise ValueError("HiF4 simulation currently requires --enforce-eager; ACL Graph is not supported.")
+        if vc.lora_config is not None:
+            raise ValueError("HiF4 simulation does not support LoRA.")
+        if self.indexer_hif4:
+            if vc.model_config.hf_config.model_type != "kimi_k31":
+                raise ValueError("Indexer HiF4 simulation currently supports Kimi K3.1 only.")
+            if vc.attention_config.indexer_kv_dtype != "auto":
+                raise ValueError(
+                    "Indexer HiF4 simulation requires indexer_kv_dtype=auto for its BF16 cache; "
+                    "the main --kv-cache-dtype is independent."
+                )
+            pc = vc.parallel_config
+            if pc.prefill_context_parallel_size != 1 or pc.decode_context_parallel_size != 1:
+                raise ValueError("Indexer HiF4 simulation does not yet support context parallelism.")
+
+
+@config(config=ConfigDict(frozen=True))
 class ExpertOffloadConfig:
     """Single-worker expert offload with optional lossy DSpark routing."""
 
@@ -737,6 +766,9 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+    quantization_simulation_config: QuantizationSimulationConfig = dataclasses.field(
+        default_factory=QuantizationSimulationConfig
+    )
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
@@ -806,6 +838,7 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        self.quantization_simulation_config.validate_runtime(vc)
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:
@@ -1007,6 +1040,9 @@ class AscendConfig:
         self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
         self.enable_sparse_li_c8 = vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"] and use_sparse
         self.enable_sparse_li_c4 = vllm_config.attention_config.indexer_kv_dtype == "mxfp4" and use_sparse
+        if self.quantization_simulation_config.indexer_hif4:
+            # All consumers must agree that this is BF16 storage, not native C4/C8.
+            self.enable_sparse_li_c8 = self.enable_sparse_li_c4 = False
         if self.enable_sparse_li_c8 and self.enable_sparse_li_c4:
             raise ValueError("enable_sparse_li_c8 and enable_sparse_li_c4 are mutually exclusive.")
         quant_config = getattr(vc, "quant_config", None)

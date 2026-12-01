@@ -80,6 +80,21 @@ The following table lists additional configuration options available in vLLM Asc
 
 The details of each configuration option are as follows:
 
+<span id="quantization_simulation_config"></span>**quantization_simulation_config**
+
+`quantization_simulation_config` is an optional typed dictionary for numerical
+experiments. Both fields default to `false`; ordinary inference is unchanged.
+
+| Name | Type | Default | Behavior |
+| ---- | ---- | ------- | -------- |
+| `quantization_simulation_config.hif4_weights` | bool | `false` | Permit weight-only simulation of ModelSlim `W4A4_HIFP4` and `W4A8_HIFP4_MXFP8` checkpoints. Decode HiF4 weights to BF16 at load time; MoE activations remain BF16. |
+| `quantization_simulation_config.indexer_hif4` | bool | `false` | Simulate HiF4 rounding of Kimi K3.1 Indexer Q/K after Hadamard, then use a BF16 K cache and BF16 Lightning Indexer. Requires `indexer_kv_dtype=auto`; the main KV cache remains independently configured. |
+
+The initial implementation requires Ascend 950, BF16, eager mode and no LoRA.
+Indexer simulation supports the base Kimi K3.1 backend with 128-dimensional
+heads, without context parallelism. See [HiF4 simulation](../feature_guide/hif4_simulation.md)
+for the numerical scope and validation limits.
+
 <span id="expert_offload_config"></span>**expert_offload_config**
 
 Single-device expert offload keeps part of the MoE expert weights in CPU memory
