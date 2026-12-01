@@ -510,7 +510,7 @@ class QuantizationSimulationConfig:
                 raise ValueError("Indexer HiF4 simulation currently supports Kimi K3.1 only.")
             if vc.attention_config.indexer_kv_dtype != "auto":
                 raise ValueError(
-                    "Indexer HiF4 simulation requires indexer_kv_dtype=auto for its BF16 cache; "
+                    "Indexer HiF4 simulation requires indexer_kv_dtype=auto for its packed HiF4 cache; "
                     "the main --kv-cache-dtype is independent."
                 )
             pc = vc.parallel_config
@@ -1041,7 +1041,7 @@ class AscendConfig:
         self.enable_sparse_li_c8 = vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"] and use_sparse
         self.enable_sparse_li_c4 = vllm_config.attention_config.indexer_kv_dtype == "mxfp4" and use_sparse
         if self.quantization_simulation_config.indexer_hif4:
-            # All consumers must agree that this is BF16 storage, not native C4/C8.
+            # HiF4 has its own storage format and feeds the ordinary BF16 selector.
             self.enable_sparse_li_c8 = self.enable_sparse_li_c4 = False
         if self.enable_sparse_li_c8 and self.enable_sparse_li_c4:
             raise ValueError("enable_sparse_li_c8 and enable_sparse_li_c4 are mutually exclusive.")

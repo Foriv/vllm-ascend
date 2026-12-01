@@ -58,6 +58,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
     get_sparse_kv_offload_manager,
 )
+from vllm_ascend.quantization.hif4_activation import decode_hif4_pages
 
 # LIM bounds mirror both BF16 and quantized kernel constants headers;
 # source-checkout tests enforce parity, independently of the draft checkpoint.
@@ -686,8 +687,16 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         request_state = metadata.lim_request_state
         prefix = metadata.copy_sfa_prefix_lens
         cache = metadata.copy_sfa_cache_tokens
-        index_cache = indexer.k_cache.kv_cache[INDEXER_K_CACHE_SLOT].view(-1, 128, 1, 128)
         table = indexer_metadata.block_table[:count].contiguous()
+        if getattr(indexer, "simulate_hif4", False) is True:
+            # LIM scores either the resident or offloaded prefix according to
+            # request state; both lengths address the indexer's page table.
+            assert prefix is not None and metadata.copy_sfa_seq_lens is not None
+            index_cache, table = decode_hif4_pages(
+                *indexer.k_cache.kv_cache, table, torch.maximum(prefix, metadata.copy_sfa_seq_lens)
+            )
+        else:
+            index_cache = indexer.k_cache.kv_cache[INDEXER_K_CACHE_SLOT].view(-1, 128, 1, 128)
         if indexer.enable_sparse_li_c8:
             n_head = indexer.n_head
             assert query_scale is not None, "C8 LIM requires query_dequant_scale from the indexer"
@@ -717,8 +726,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 self.lim_misses[:count],
             )
         else:
-            if self.lim_key_scale is None:
+            if self.lim_key_scale is None or self.lim_key_scale.shape != index_cache.shape[:3]:
                 self.lim_key_scale = torch.empty(index_cache.shape[:3], dtype=torch.float32, device=query.device)
+            if self.lim_query_scale is None:
                 self.lim_query_scale = torch.empty(
                     (self.lim_topk_src.shape[0], query.shape[1]), dtype=torch.float32, device=query.device
                 )

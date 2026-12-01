@@ -1,5 +1,6 @@
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, fields, replace
 from importlib.util import find_spec
 from typing import Any
@@ -59,7 +60,8 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
-from vllm_ascend.quantization.hif4_activation import fake_quant_hif4_activation
+from vllm_ascend.quantization.hif4_activation import decode_hif4_pages, fake_quant_hif4_activation, pack_hif4_key
+from vllm_ascend.quantization.hif4_format import HIF4_BLOCK_SIZE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.utils import (
     _round_up,
@@ -496,7 +498,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     def _build_cache_spec(self, source: AttentionSpec, vllm_config: VllmConfig) -> AscendSFAIndexerCacheSpec:
         """Describe the data/scale format selected once in backend initialization."""
-        if self.enable_sparse_li_c4:
+        if getattr(self, "simulate_hif4", False):
+            head_size = self.head_dim // 2
+            scale_dim = 4 * (self.head_dim // HIF4_BLOCK_SIZE)
+            dtype = scale_dtype = torch.uint8
+        elif self.enable_sparse_li_c4:
             # Two 4-bit values per byte, with one scale per 32 values.
             head_size = self.head_dim // 2
             dtype = self.c4_k_cache_dtype
@@ -623,7 +629,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     def num_cache_tensors(self) -> int:
         """Number of tensors this indexer's cache occupies in the composed
         ``kv_cache`` tuple (k cache only, or k cache plus scale cache)."""
-        return 2 if self.enable_sparse_li_quant else 1
+        return 2 if self.enable_sparse_li_quant or getattr(self, "simulate_hif4", False) else 1
 
     def _quantize_li_tensor(
         self, x: torch.Tensor, *, defer_scale_cast: bool = False
@@ -678,6 +684,17 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         require the builder's matching ``cache_scatter_indices``.
         """
         indexer_k_cache = self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT]
+        if getattr(self, "simulate_hif4", False):
+            # PAD_SLOT_ID (-1) must never alias the last row of a byte cache.
+            assert k_li_scale is not None
+            live_rows = (slot_mapping.flatten() >= 0).nonzero().flatten()
+            if live_rows.numel() == 0:
+                return
+            slot_mapping = slot_mapping.flatten().index_select(0, live_rows)
+            k_li = k_li.index_select(0, live_rows)
+            k_li_scale = k_li_scale.index_select(0, live_rows)
+            if cache_scatter_indices is not None:
+                cache_scatter_indices = cache_scatter_indices.index_select(0, live_rows)
         # float4_e2m1fn_x2 / float8_e8m0fnu are not supported by the scatter
         # kernel; view as uint8 (same 1-byte layout) for the cache write.
         if k_li.dtype == torch_npu.float4_e2m1fn_x2:
@@ -689,7 +706,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             slot_mapping,
             cache_scatter_indices,
         )
-        if self.enable_sparse_li_quant:
+        if self.enable_sparse_li_quant or getattr(self, "simulate_hif4", False):
             assert k_li_scale is not None
             # C4 scale is multi-dimensional (b*s, d/64, 2); C8 is (b*s, 1).
             # Keep all trailing dims beyond the token axis for the scatter.
@@ -759,9 +776,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         k_li, indexer_weights = self._project_k(hidden_states, cos, sin, projected_kw=projected_kw)
         if getattr(self, "simulate_hif4", False):
-            # Match Q's rotation, then persist only the dequantized BF16 values.
-            k_li = self._simulate_hif4_tensor(k_li)
-            k_li_scale = None
+            assert self.q_hadamard is not None
+            k_li, k_li_scale = pack_hif4_key(k_li @ self.q_hadamard)
         elif self.enable_sparse_li_quant:
             if quantize:
                 k_li, k_li_scale = self._quantize_li_tensor(k_li, defer_scale_cast=defer_scale_cast)
@@ -1202,6 +1218,15 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 return_local=self._local_topk,
                 visible_lengths=pack_visible_lengths,
             )
+        if getattr(self, "simulate_hif4", False):
+            key, table = decode_hif4_pages(
+                *kv_cache, indexer_metadata.block_table, indexer_metadata.actual_seq_lengths_key
+            )
+            # Metadata can be shared across layers. The remapping addresses
+            # only this invocation's temporary BF16 pages.
+            indexer_metadata = copy(indexer_metadata)
+            indexer_metadata.block_table = table
+            kv_cache = (key,)
         return DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,

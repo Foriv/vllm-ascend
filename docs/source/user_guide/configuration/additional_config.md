@@ -88,7 +88,7 @@ experiments. Both fields default to `false`; ordinary inference is unchanged.
 | Name | Type | Default | Behavior |
 | ---- | ---- | ------- | -------- |
 | `quantization_simulation_config.hif4_weights` | bool | `false` | Permit weight-only simulation of ModelSlim `W4A4_HIFP4` and `W4A8_HIFP4_MXFP8` checkpoints. Decode HiF4 weights to BF16 at load time; MoE activations remain BF16. |
-| `quantization_simulation_config.indexer_hif4` | bool | `false` | Simulate HiF4 rounding of Kimi K3.1 Indexer Q/K after Hadamard, then use a BF16 K cache and BF16 Lightning Indexer. Requires `indexer_kv_dtype=auto`; the main KV cache remains independently configured. |
+| `quantization_simulation_config.indexer_hif4` | bool | `false` | Round Kimi K3.1 Indexer Q/K to HiF4 after Hadamard. Store packed K and scale bytes and decode referenced pages to BF16 for Lightning Indexer. Requires `indexer_kv_dtype=auto`; the main KV cache remains independently configured. |
 
 The initial implementation requires Ascend 950, BF16, eager mode and no LoRA.
 Indexer simulation supports the base Kimi K3.1 backend with 128-dimensional
