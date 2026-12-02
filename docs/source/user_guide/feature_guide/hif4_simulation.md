@@ -10,7 +10,7 @@ memory or performance behavior. It is disabled by default.
 | --------- | -------------- |
 | Routed experts | Decode ModelSlim HiF4 weights at load time; delegate layout preparation and execution to main's unquantized MoE implementation. |
 | Shared experts | Decode HiF4 weights at load time; execute BF16 Linear. |
-| Indexer | Apply Hadamard once to Q and K. Round Q to HiF4 and restore BF16 immediately. Store packed HiF4 K with its scales and decode the requested pages to BF16 before ordinary Lightning Indexer. |
+| Indexer | Apply Hadamard once to Q and each new K, then quantize to HiF4 and restore BF16. Write restored K to the ordinary BF16 cache and use BF16 Lightning Indexer. |
 | Main DSA | Existing main implementation; main KV cache dtype is independently configured. |
 
 The checkpoint labels `W4A4_HIFP4` and `W4A8_HIFP4_MXFP8` identify the weight
@@ -33,8 +33,8 @@ Add these options to an otherwise compatible Kimi K3.1 launch command:
 This is a configuration example, not an end-to-end validated launch command.
 The two switches can be enabled independently. A HiF4 checkpoint requires
 `hif4_weights=true`; an ordinary MXFP checkpoint can exercise Indexer simulation
-alone. `indexer_hif4=true` requires `indexer_kv_dtype=auto` and allocates packed
-HiF4 Indexer storage. Keeping `fp8`, `int8` or `mxfp4` for that argument raises an
+alone. `indexer_hif4=true` requires `indexer_kv_dtype=auto` and allocates BF16
+Indexer storage. Keeping `fp8`, `int8` or `mxfp4` for that argument raises an
 error instead of silently replacing a requested native cache format. The main
 `--kv-cache-dtype fp8` is unaffected.
 
@@ -57,15 +57,13 @@ error instead of silently replacing a requested native cache format. The main
   [JustQJ/fakequant-intro](https://github.com/JustQJ/fakequant-intro/blob/18f99d7f774fbb4bf5d45cef046ab254badff7cf/fakequant-imp.md#hif4),
   fixed at commit `18f99d7f774fbb4bf5d45cef046ab254badff7cf`
   (document Git blob `a1de6dafc6b88d57457387f0e2ff47377663d9f6`).
-  Q preserves the reference's numerical rules. K exposes the same rounding intermediates
-  for packing and is tested against the original Q round trip. Both use E6M2 base-scale
+  Q and each new K use the same round-trip function. Both use E6M2 base-scale
   rounding, a BF16 reciprocal, thresholds 4/2 and half-away-from-zero element
   rounding. It clamps the base scale to `[2**-48, 1.5 * 2**15]`.
-  Q restoration and page decoding return BF16. No native HiF4 operator is required.
+  The round trip returns BF16. No native HiF4 operator is required.
   The E6M2 rounding step is constructed from the clamped FP32 base exponent
   bits instead of `torch.frexp`, which falls back to CPU on the tested A5
-  backend. The packed EA NaN marker is filled in int32 before converting to
-  uint8, because that backend does not support uint8 `masked_fill`.
+  backend.
 - The reused example replaces the first draft's round-to-nearest-even
   activation algorithm and its additional BF16 intermediate boundaries.
   Midpoints can therefore change (for EA=1 and no local scaling,
@@ -73,16 +71,14 @@ error instead of silently replacing a requested native cache format. The main
   numerical behavior, not a claim of bitwise agreement with a native A6 kernel.
   The private weight decoder remains separate: it reads ModelSlim packed
   metadata, while the example directly returns dequantized floating values.
-- Every 64 K components occupy 32 code bytes (even element in the low nibble)
-  and four scale bytes: E6M2 base, eight group-of-eight flags, and sixteen
-  group-of-four flags in two bytes. Earlier groups use the low bits. For a
-  128-dimensional K this is 64 + 8 bytes per token before allocator padding.
-  These buffers use the simulation's layout, independent of the native C4 ABI.
-- On each LI call, valid sequence lengths select pages from the request block
-  table. Shared pages decode once for that call into temporary BF16 storage,
-  and a compact page table preserves logical positions. No K is rotated or
-  quantized again on read. Account for this BF16 workspace separately from
-  the persistent cache. Restart with fresh pages when switching formats.
+- Each new K is rounded once before writing, including layers that reuse top-k.
+  Its restored BF16 values retain the HiF4 quantization error in the ordinary
+  paged cache. A 128-dimensional K occupies 256 bytes before allocator padding.
+  Dynamic scales are consumed during the round trip.
+- Scoring reads historical K directly through the original block table.
+  History is not rotated or quantized again on read. This simulates numerical
+  error using BF16 storage and compute. Restart with fresh caches when switching
+  from the previous packed-cache implementation.
 - Native quant-cache fusion, quantized cache store and Q/K stream overlap are
   bypassed in Indexer simulation so every write/scoring call sees the simulated
   values. This intentionally changes performance.
@@ -96,7 +92,7 @@ error instead of silently replacing a requested native cache format. The main
 CPU tests cover known rounding examples, independent scalar-reference
 comparisons, empty/noncontiguous inputs, packed-weight sign/nibble layout and
 valid NaN scale bit patterns. Mocked integration tests check weight delegation,
-Indexer Q/K processing, packed cache persistence, page remapping and fast-path selection.
+Indexer Q/K processing, BF16 cache persistence, original page-table reuse and fast-path selection.
 
 Targeted Ascend 950PR checks with torch-npu 2.10.0.post7 also exercise actual
 NPU Q rounding, K packing/unpacking, and referenced-page decoding. They compare

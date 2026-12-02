@@ -13,10 +13,7 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_kv_offload import AscendSFAKVOffloadImpl
 from vllm_ascend.device.device_op import A5DeviceAdaptor
 from vllm_ascend.quantization.hif4_activation import (
-    decode_hif4_pages,
     fake_quant_hif4_activation,
-    pack_hif4_key,
-    unpack_hif4_key,
 )
 
 
@@ -40,13 +37,13 @@ def _values():
 
 
 def _cache(pages, page_size):
-    return tuple(torch.zeros(pages, page_size, 1, width, dtype=torch.uint8) for width in (64, 8))
+    return (torch.zeros(pages, page_size, 1, 128, dtype=torch.bfloat16),)
 
 
-def test_offload_bf16_selector_decodes_only_visible_pages(monkeypatch):
+def test_offload_bf16_selector_reuses_cache_and_page_table(monkeypatch):
     physical = torch.randn(4, 128, 1, 128, dtype=torch.bfloat16)
     indexer = _backend()
-    indexer.k_cache = SimpleNamespace(kv_cache=pack_hif4_key(physical))
+    indexer.k_cache = SimpleNamespace(kv_cache=(fake_quant_hif4_activation(physical),))
     metadata = SimpleNamespace(
         copy_sfa_pool_entries=torch.tensor([0]),
         num_decode_tokens=1,
@@ -69,18 +66,15 @@ def test_offload_bf16_selector_decodes_only_visible_pages(monkeypatch):
         AscendSFAKVOffloadImpl._lim_select(
             selector, query, torch.ones(1, 1), indexer, SimpleNamespace(block_table=table)
         )
-        dummy_scales, decoded, compact = op.call_args.args[3:6]
-        visible = (length + 127) // 128
-        assert decoded.shape == (visible, 128, 1, 128)
-        assert dummy_scales.shape == decoded.shape[:3]
-        ids = table[0, :visible].long()
-        torch.testing.assert_close(
-            decoded[compact[0, :visible].long()], fake_quant_hif4_activation(physical[ids]), rtol=0, atol=0
-        )
+        dummy_scales, cached, passed_table = op.call_args.args[3:6]
+        assert cached.data_ptr() == indexer.k_cache.kv_cache[0].data_ptr()
+        assert dummy_scales.shape == cached.shape[:3]
+        assert passed_table.data_ptr() == table.data_ptr()
+        torch.testing.assert_close(cached, fake_quant_hif4_activation(physical), rtol=0, atol=0)
     assert table.tolist() == [[3, 1, -1]]
 
 
-def test_simulated_q_and_decoded_k_match_original_roundtrip():
+def test_simulated_q_and_k_match_original_roundtrip():
     backend = _backend()
     x = _values()
     weights = torch.tensor([[1.0], [2.0]])
@@ -89,10 +83,10 @@ def test_simulated_q_and_decoded_k_match_original_roundtrip():
     q, q_scale, q_shape = backend._forward_q(x, x, x, x)
     k, k_scale, returned_weights = backend.forward_k(x, x, x)
     torch.testing.assert_close(q, fake_quant_hif4_activation(x), rtol=0, atol=0)
-    torch.testing.assert_close(unpack_hif4_key(k, k_scale), q, rtol=0, atol=0)
+    torch.testing.assert_close(k, q, rtol=0, atol=0)
     assert q[0, 0, 9] == 3.125 and q[0, 0, 12] == -2.5
     assert q_scale is q_shape is None
-    assert k.dtype == k_scale.dtype == torch.uint8
+    assert k.dtype == torch.bfloat16 and k_scale is None
     assert returned_weights is weights and q.dtype == torch.bfloat16
 
 
@@ -125,7 +119,7 @@ def test_shared_topk_still_writes_simulated_k(monkeypatch):
         num_actual_tokens=2,
     )
     assert backend.forward(x, x, x, metadata, compute_topk=False) is None
-    decoded = unpack_hif4_key(*cache)
+    decoded = cache[0]
     torch.testing.assert_close(decoded.view(4, 128)[[0, 3]], fake_quant_hif4_activation(x).view(2, 128))
     for component in cache:
         assert torch.count_nonzero(component[0, [1, 2]]) == 0
@@ -143,7 +137,7 @@ def test_disabled_simulation_preserves_bf16_path():
     assert q is x and k is x
 
 
-def test_simulation_cache_spec_is_packed_independent_of_main_fp8(monkeypatch):
+def test_simulation_cache_spec_is_bf16_independent_of_main_fp8(monkeypatch):
     backend = _backend()
     backend.customize_spec = Mock(side_effect=lambda source, **kwargs: SimpleNamespace(**kwargs))
     monkeypatch.setattr(indexer_module, "enable_sfa_dcp_replicated_indexer", lambda _: False)
@@ -152,8 +146,8 @@ def test_simulation_cache_spec_is_packed_independent_of_main_fp8(monkeypatch):
         cache_config=SimpleNamespace(cache_dtype="fp8"),
     )
     spec = backend._build_cache_spec(object(), config)
-    assert spec.dtype == spec.scale_dtype == torch.uint8 and spec.head_size == 64
-    assert spec.scale_dim == 8 and backend.num_cache_tensors == 2
+    assert spec.dtype == torch.bfloat16 and spec.head_size == 128
+    assert spec.scale_dim == 0 and backend.num_cache_tensors == 1
     assert not spec.cache_sparse_li_c4 and not spec.cache_sparse_li_c8
     assert config.cache_config.cache_dtype == "fp8"
 
@@ -169,7 +163,7 @@ def test_hadamard_is_applied_once_before_reused_quantization():
     q, _, _ = backend._forward_q(x, x, x, x)
     k, scales, _ = backend.forward_k(x, x, x)
     torch.testing.assert_close(q, expected, rtol=0, atol=0)
-    torch.testing.assert_close(unpack_hif4_key(k, scales), expected, rtol=0, atol=0)
+    torch.testing.assert_close(k, expected, rtol=0, atol=0)
     assert not torch.equal(expected, fake_quant_hif4_activation(x))
 
 
@@ -189,9 +183,17 @@ def test_prefill_and_decode_reach_bf16_li_with_simulated_history(monkeypatch):
 
     def lightning_indexer(**kwargs):
         # CPU reference for one request, including the paged read and causal mask.
-        captured.append({**kwargs, "query": kwargs["query"].clone(), "key": kwargs["key"].clone()})
+        captured.append(
+            {
+                **kwargs,
+                "query": kwargs["query"].clone(),
+                "key": kwargs["key"].clone(),
+                "cache_address": kwargs["key"].data_ptr(),
+            }
+        )
         length = int(kwargs["actual_seq_lengths_key"][0])
-        key = kwargs["key"][kwargs["block_table"][0].long()].reshape(-1, 128)[:length]
+        pages = (length + kwargs["key"].size(1) - 1) // kwargs["key"].size(1)
+        key = kwargs["key"][kwargs["block_table"][0, :pages].long()].reshape(-1, 128)[:length]
         scores = (kwargs["query"].float() @ key.float().T).relu()
         scores = (scores * kwargs["weights"].float().unsqueeze(-1)).sum(1)
         scores = scores.masked_fill(
@@ -210,7 +212,8 @@ def test_prefill_and_decode_reach_bf16_li_with_simulated_history(monkeypatch):
     prefill_k = _values()
     decode_k = _values()[:1] * 2
     history = []
-    for keys, slots, key_len in ((prefill_k, [6, 7], 2), (decode_k, [2], 3), (decode_k * 2, [3], 4)):
+    backend._simulate_hif4_tensor = Mock(wraps=backend._simulate_hif4_tensor)
+    for step, (keys, slots, key_len) in enumerate(((prefill_k, [6, 7], 2), (decode_k, [2], 3), (decode_k * 2, [3], 4))):
         tokens = keys.shape[0]
         query = keys.repeat(1, 32, 1)
         weights = torch.ones(tokens, 32, dtype=torch.bfloat16)
@@ -235,7 +238,11 @@ def test_prefill_and_decode_reach_bf16_li_with_simulated_history(monkeypatch):
         assert captured[-1]["layout_query"] == "TND" and captured[-1]["layout_key"] == "PA_BSND"
         assert captured[-1]["sparse_mode"] == 3
         history.append(fake_quant_hif4_activation(keys))
-        logical = captured[-1]["key"][captured[-1]["block_table"][0].long()].reshape(-1, 1, 128)[:key_len]
+        pages = (key_len + cache[0].size(1) - 1) // cache[0].size(1)
+        logical = captured[-1]["key"][captured[-1]["block_table"][0, :pages].long()].reshape(-1, 1, 128)[:key_len]
+        assert captured[-1]["block_table"] is metadata.block_table
+        assert captured[-1]["cache_address"] == cache[0].data_ptr()
+        assert backend._simulate_hif4_tensor.call_count == 2 * (step + 1)
         reference = torch.cat(history)
         torch.testing.assert_close(logical, reference, rtol=0, atol=0)
         torch.testing.assert_close(metadata.block_table, torch.tensor([[3, 1, -1]], dtype=torch.int32))
@@ -244,57 +251,28 @@ def test_prefill_and_decode_reach_bf16_li_with_simulated_history(monkeypatch):
             torch.testing.assert_close(indices[:, 0], scores.topk(2).indices.int())
 
 
-def test_shared_and_padded_pages_preserve_request_mapping():
-    keys = torch.randn(5, 4, 1, 128, generator=torch.Generator().manual_seed(12)).bfloat16()
-    packed, scales = pack_hif4_key(keys)
-    table = torch.tensor([[4, 2, -1], [4, 0, 999], [-1, -1, -1]], dtype=torch.int32)
-    decoded, compact = decode_hif4_pages(packed, scales, table, torch.tensor([7, 4, 0]))
-    assert decoded.size(0) == 2
-    assert compact[0, 0] == compact[1, 0]
-    torch.testing.assert_close(decoded[compact[0, :2].long()], fake_quant_hif4_activation(keys[[4, 2]]), rtol=0, atol=0)
-
-
-def test_packed_key_bytes_and_scale_field_order():
-    # EA=1, EB=1 for the second octet, EC=1 for the fourth quartet.
-    key = torch.zeros(1, 64, dtype=torch.bfloat16)
-    key[0, :2] = torch.tensor([0.25, -0.5])
-    key[0, 12] = 7
-    packed, scales = pack_hif4_key(key)
-    assert scales.tolist() == [[0xC0, 0x02, 0x08, 0x00]]
-    assert packed[0, 0] == 0xA1 and packed[0, 6] == 0x07
-    torch.testing.assert_close(unpack_hif4_key(packed, scales), fake_quant_hif4_activation(key), rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("factor", [2.0**-50, 0.03125, 1.0, 4096.0, 2.0**20])
-def test_packed_key_matches_unchanged_reference(factor):
-    x = (torch.randn(5, 7, 256, generator=torch.Generator().manual_seed(5)) * factor).bfloat16().transpose(0, 1)
-    decoded = unpack_hif4_key(*pack_hif4_key(x))
-    torch.testing.assert_close(decoded, fake_quant_hif4_activation(x), rtol=0, atol=0)
-
-
-def test_strided_page_write_skips_padding_and_keeps_scale_plane(monkeypatch):
+def test_strided_bf16_page_write_skips_padding(monkeypatch):
     backend = _backend()
-    backing = torch.zeros(3, 144, dtype=torch.uint8)
-    data = backing[:, :128].view(3, 2, 1, 64)
-    scales = backing[:, 128:].view(3, 2, 1, 8)
-    backend.k_cache = SimpleNamespace(kv_cache=(data, scales))
+    backing = torch.zeros(3, 272, dtype=torch.bfloat16)
+    data = backing[:, :256].view(3, 2, 1, 128)
+    backend.k_cache = SimpleNamespace(kv_cache=(data,))
 
     def scatter(destination, page_and_row, updates):
         destination[page_and_row[:, 0], page_and_row[:, 1]] = updates
 
     monkeypatch.setattr(indexer_module.DeviceOperator, "scatter_cache", staticmethod(scatter))
     keys = _values()
-    backend.write_cache(*pack_hif4_key(keys), torch.tensor([2, -1]), torch.tensor([[1, 0], [-1, 1]]))
-    torch.testing.assert_close(unpack_hif4_key(data[1, :1], scales[1, :1]), fake_quant_hif4_activation(keys[:1]))
+    backend.write_cache(fake_quant_hif4_activation(keys), None, torch.tensor([2, -1]), torch.tensor([[1, 0], [-1, 1]]))
+    torch.testing.assert_close(data[1, :1], fake_quant_hif4_activation(keys[:1]))
     assert torch.count_nonzero(backing[[0, 2]]) == 0
 
 
 @pytest.mark.parametrize("strided", [False, True])
-def test_cache_slot_reuse_updates_both_planes_and_preserves_other_tokens(monkeypatch, strided):
+def test_bf16_cache_slot_reuse_preserves_other_tokens(monkeypatch, strided):
     backend = _backend()
     if strided:
-        backing = torch.full((3, 144), 17, dtype=torch.uint8)
-        cache = (backing[:, :128].view(3, 2, 1, 64), backing[:, 128:].view(3, 2, 1, 8))
+        backing = torch.full((3, 272), 17, dtype=torch.bfloat16)
+        cache = (backing[:, :256].view(3, 2, 1, 128),)
     else:
         cache = _cache(3, 2)
     backend.k_cache = SimpleNamespace(kv_cache=cache)
@@ -313,16 +291,16 @@ def test_cache_slot_reuse_updates_both_planes_and_preserves_other_tokens(monkeyp
         values = keys * amplitude
         slots = torch.tensor([2, -1 if step else 5])
         scatter_ids = torch.stack((slots // 2, slots % 2), dim=-1) if strided else None
-        codes, scales = pack_hif4_key(values)
-        backend.write_cache(codes, scales, slots, scatter_ids)
-        for plane, update, previous in zip(cache, (codes, scales), before):
+        restored = fake_quant_hif4_activation(values)
+        backend.write_cache(restored, None, slots, scatter_ids)
+        for plane, update, previous in zip(cache, (restored,), before):
             expected = previous.clone()
             for token, slot in enumerate(slots.tolist()):
                 if slot >= 0:
                     expected[slot // 2, slot % 2] = update[token]
             assert torch.equal(plane, expected)
         torch.testing.assert_close(
-            unpack_hif4_key(cache[0][1, :1], cache[1][1, :1]),
+            cache[0][1, :1],
             fake_quant_hif4_activation(values[:1]),
             rtol=0,
             atol=0,
@@ -333,9 +311,9 @@ def test_all_padding_slots_do_not_call_scatter(monkeypatch):
     backend = _backend()
     cache = _cache(2, 2)
     backend.k_cache = SimpleNamespace(kv_cache=cache)
-    forbidden = Mock(side_effect=AssertionError("Padding must never write either cache plane"))
+    forbidden = Mock(side_effect=AssertionError("Padding must never write the cache"))
     monkeypatch.setattr(indexer_module.DeviceOperator, "scatter_cache", forbidden)
-    backend.write_cache(*pack_hif4_key(_values()), torch.tensor([-1, -1]))
+    backend.write_cache(fake_quant_hif4_activation(_values()), None, torch.tensor([-1, -1]))
     forbidden.assert_not_called()
     assert all(torch.count_nonzero(plane) == 0 for plane in cache)
 
@@ -353,15 +331,16 @@ def test_dense_hadamard_precedes_quantization_and_history_is_not_requantized(mon
     backend._project_q = Mock(return_value=q_input)
     backend._project_k = Mock(return_value=(k_input, weights))
     q, _, _ = backend._forward_q(q_input, q_input, q_input, q_input)
-    codes, scales, _ = backend.forward_k(k_input, k_input, k_input)
+    restored_k, scale, _ = backend.forward_k(k_input, k_input, k_input)
     expected_q = fake_quant_hif4_activation(q_input @ backend.q_hadamard)
     expected_k = fake_quant_hif4_activation(k_input @ backend.q_hadamard)
     torch.testing.assert_close(q, expected_q, rtol=0, atol=0)
-    torch.testing.assert_close(unpack_hif4_key(codes, scales), expected_k, rtol=0, atol=0)
+    torch.testing.assert_close(restored_k, expected_k, rtol=0, atol=0)
     assert not torch.equal(expected_q, fake_quant_hif4_activation(q_input) @ backend.q_hadamard)
-    before = codes.clone(), scales.clone()
-    decoded, table = decode_hif4_pages(codes.unsqueeze(0), scales.unsqueeze(0), torch.tensor([[0]]), torch.tensor([3]))
-    actual_scores = (q.float() @ decoded[table[0]].reshape(3, 128).float().T).relu()
+    assert scale is None
+    cache = restored_k.unsqueeze(0)
+    before = cache.clone()
+    actual_scores = (q.float() @ cache[0].reshape(3, 128).float().T).relu()
     reference_scores = (expected_q.float() @ expected_k[:, 0].float().T).relu()
     torch.testing.assert_close(actual_scores, reference_scores, rtol=0, atol=0)
-    assert torch.equal(codes, before[0]) and torch.equal(scales, before[1])
+    assert torch.equal(cache, before)

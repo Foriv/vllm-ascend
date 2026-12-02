@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Checkpoint and paged-cache contracts, independent of a full model load."""
+"""Checkpoint weight contracts, independent of a full model load."""
 
 import math
 
 import pytest
 import torch
 
-from vllm_ascend.quantization import hif4_activation as activation
 from vllm_ascend.quantization.hif4_format import (
     dequantize_hif4_weight,
     dequantize_hif4_weight_stack,
@@ -95,54 +94,3 @@ def test_expert_layout_with_distinct_scales_and_strided_input(experts, outputs, 
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert actual.transpose(1, 2).contiguous().data_ptr() == actual.data_ptr()
     assert torch.equal(packed, before[0]) and torch.equal(scales.view(torch.int32), before[1])
-
-
-@pytest.mark.parametrize("page_size,pages", [(128, 35), (512, 11)])
-def test_visible_pages_decode_in_bounded_chunks_without_reading_poisoned_pages(monkeypatch, page_size, pages):
-    generator = torch.Generator().manual_seed(59)
-    keys = torch.randn(pages + 2, page_size, 1, 128, generator=generator).bfloat16()
-    packed, scales = activation.pack_hif4_key(keys)
-    scales[-2:, ..., ::4] = 255  # Unreferenced pages must not contaminate the result.
-    table = torch.arange(pages - 1, -1, -1, dtype=torch.int32).reshape(1, -1)
-    original_table = table.clone()
-    unpack = activation.unpack_hif4_key
-    chunk_tokens = []
-
-    def tracked_unpack(data, metadata):
-        chunk_tokens.append(data.shape[0] * data.shape[1])
-        return unpack(data, metadata)
-
-    monkeypatch.setattr(activation, "unpack_hif4_key", tracked_unpack)
-    decoded, compact = activation.decode_hif4_pages(packed, scales, table, torch.tensor([pages * page_size - 1]))
-    expected = activation.fake_quant_hif4_activation(keys[table[0].long()])
-    torch.testing.assert_close(decoded[compact[0].long()], expected, rtol=0, atol=0)
-    assert len(chunk_tokens) == math.ceil(pages / (4096 // page_size))
-    assert max(chunk_tokens) <= 4096 and decoded.isfinite().all()
-    assert torch.equal(table, original_table)
-
-
-def test_no_visible_tokens_does_not_decode_or_read_invalid_page_ids(monkeypatch):
-    packed = torch.zeros(2, 4, 1, 64, dtype=torch.uint8)
-    scales = torch.full((2, 4, 1, 8), 255, dtype=torch.uint8)
-
-    def forbidden_unpack(*args):
-        raise AssertionError("No visible tokens must not read any cached K")
-
-    monkeypatch.setattr(activation, "unpack_hif4_key", forbidden_unpack)
-    table = torch.tensor([[-1, 999], [999, -1]], dtype=torch.int32)
-    decoded, compact = activation.decode_hif4_pages(packed, scales, table, torch.zeros(2, dtype=torch.int32))
-    assert decoded.shape == (1, 4, 1, 128) and decoded.dtype == torch.bfloat16
-    assert torch.count_nonzero(decoded) == torch.count_nonzero(compact) == 0
-    assert table.tolist() == [[-1, 999], [999, -1]]
-
-
-def test_remote_note_example_has_expected_scale_bytes_and_rounding():
-    values = torch.zeros(1, 64, dtype=torch.bfloat16)
-    values[0, :9] = torch.tensor([1, -5, 2, -0.5, 0, 3, -2, 1, 7], dtype=torch.bfloat16)
-    packed, scales = activation.pack_hif4_key(values)
-    assert scales.tolist() == [[0xC0, 0x03, 0x05, 0x00]]
-    # -0.5 is halfway between grid points in its quartet: half-away -> -1.
-    expected = values.clone()
-    expected[0, 3] = -1
-    torch.testing.assert_close(activation.unpack_hif4_key(packed, scales), expected, rtol=0, atol=0)
-    torch.testing.assert_close(activation.fake_quant_hif4_activation(values), expected, rtol=0, atol=0)

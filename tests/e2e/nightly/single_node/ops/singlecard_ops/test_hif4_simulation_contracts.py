@@ -9,10 +9,7 @@ import torch_npu
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from vllm_ascend.quantization.hif4_activation import (
-    decode_hif4_pages,
     fake_quant_hif4_activation,
-    pack_hif4_key,
-    unpack_hif4_key,
 )
 from vllm_ascend.quantization.hif4_format import dequantize_hif4_weight_stack, unpack_hif4_scales
 
@@ -72,14 +69,12 @@ def _hadamard():
 
 @pytest.mark.parametrize("factor", [2.0**-30, 1.0, 2.0**16])
 @torch.inference_mode()
-def test_npu_packed_bytes_match_cpu_with_strided_heads(factor):
+def test_npu_fake_quant_matches_cpu_with_strided_heads(factor):
     x = (torch.randn(3, 32, 128, generator=torch.Generator().manual_seed(71)) * factor).bfloat16()
     x = x.transpose(0, 1)
-    cpu_codes, cpu_scales = pack_hif4_key(x)
-    codes, scales = pack_hif4_key(x.npu())
-    assert codes.device.type == scales.device.type == "npu"
-    assert torch.equal(codes.cpu(), cpu_codes) and torch.equal(scales.cpu(), cpu_scales)
-    torch.testing.assert_close(unpack_hif4_key(codes, scales).cpu(), fake_quant_hif4_activation(x), rtol=0, atol=0)
+    restored = fake_quant_hif4_activation(x.npu())
+    assert restored.device.type == "npu" and restored.dtype == torch.bfloat16
+    torch.testing.assert_close(restored.cpu(), fake_quant_hif4_activation(x), rtol=0, atol=0)
 
 
 @torch.inference_mode()
@@ -96,30 +91,6 @@ def test_npu_expert_layout_preserves_nan_scale_bits_and_reuses_storage():
     assert actual.transpose(1, 2).contiguous().data_ptr() == actual.data_ptr()
 
 
-@pytest.mark.parametrize("length", [0, 1, 512, 513, 5121])
-@torch.inference_mode()
-def test_npu_visible_page_mapping_and_shared_prefix(length):
-    keys = torch.randn(12, 512, 1, 128, generator=torch.Generator().manual_seed(73)).bfloat16()
-    packed, scales = pack_hif4_key(keys.npu())
-    # Reverse order, shared first page, and padding that must not be dereferenced.
-    table = torch.arange(10, -1, -1, dtype=torch.int32).repeat(2, 1)
-    lengths = torch.tensor([length, min(length, 512)], dtype=torch.int32)
-    for row, tokens in enumerate(lengths.tolist()):
-        table[row, (tokens + 511) // 512 :] = -1
-    original = table.clone()
-    decoded, compact = decode_hif4_pages(packed, scales, table.npu(), lengths.npu())
-    expected = fake_quant_hif4_activation(keys)
-    decoded, compact = decoded.cpu(), compact.cpu()
-    for row, tokens in enumerate(lengths.tolist()):
-        count = (tokens + 511) // 512
-        if count:
-            torch.testing.assert_close(
-                decoded[compact[row, :count].long()], expected[table[row, :count].long()], rtol=0, atol=0
-            )
-    assert torch.equal(table, original)
-    assert decoded.shape[0] == max(1, (length + 511) // 512)
-
-
 @pytest.mark.parametrize("key_length", [33, 2057])
 @torch.inference_mode()
 def test_real_bf16_indexer_causal_topk_after_hif4_rotation(key_length):
@@ -130,24 +101,23 @@ def test_real_bf16_indexer_causal_topk_after_hif4_rotation(key_length):
     keys = torch.randn(pages, page_size, 1, 128, generator=generator).bfloat16().npu()
     rotation = _hadamard().npu()
     q = fake_quant_hif4_activation(q @ rotation)
-    packed, scales = pack_hif4_key(keys @ rotation)
+    cached = fake_quant_hif4_activation(keys @ rotation)
     physical_table = torch.arange(pages - 1, -1, -1, dtype=torch.int32).reshape(1, -1).npu()
     key_lengths = torch.tensor([key_length], dtype=torch.int32).npu()
-    decoded, compact = decode_hif4_pages(packed, scales, physical_table, key_lengths)
     weights = torch.rand(query_tokens, heads, generator=generator).bfloat16().npu()
     indices, _ = torch_npu.npu_lightning_indexer(
         query=q,
-        key=decoded,
+        key=cached,
         weights=weights,
         actual_seq_lengths_query=torch.tensor([query_tokens], dtype=torch.int32).npu(),
         actual_seq_lengths_key=key_lengths,
-        block_table=compact,
+        block_table=physical_table,
         layout_query="TND",
         layout_key="PA_BSND",
         sparse_count=sparse_count,
         sparse_mode=3,
     )
-    logical = decoded.cpu()[compact.cpu()[0].long()].reshape(-1, 128)[:key_length].float()
+    logical = cached.cpu()[physical_table.cpu()[0].long()].reshape(-1, 128)[:key_length].float()
     reference = (q.cpu().float() @ logical.T).relu()
     reference = (reference * weights.cpu().float().unsqueeze(-1)).sum(1)
     rows = indices.cpu().reshape(query_tokens, -1)
