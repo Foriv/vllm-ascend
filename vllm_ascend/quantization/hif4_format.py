@@ -85,21 +85,15 @@ def decode_hif4_weight(packed_weight: torch.Tensor) -> torch.Tensor:
 
 
 def _e6m2_to_float(bits: torch.Tensor) -> torch.Tensor:
-    """E6M2 位域 → 浮点（exponent bias 48，mantissa 2bit）。"""
+    """直接构造 FP32 位型，避免设备 exp2 的近似误差。"""
     exp = (bits >> HIF4_SCALE_MANTISSA_BITS) & 0x3F
     mant = bits & 0x03
-    return (1.0 + mant.to(torch.float32) / 4.0) * torch.exp2((exp - HIF4_SCALE_BIAS).to(torch.float32))
-
-
-def _unpack_e1_bits(byte_value: torch.Tensor, count: int, offset: int = 0) -> torch.Tensor:
-    """把低位在前的 1bit 序列拆成 (..., count) 的指数（0/1）。
-
-    注意：这里的实现依赖"张量位移张量"。NPU 后端不支持该形式（会报
-    ``aclnnRightShift 161002``），因此调用方必须传入 CPU 张量；标量位移在 NPU
-    上是正常的，但为了统一，这个函数只用于 CPU 上的 scale 解包。
-    """
-    shifts = torch.arange(offset, offset + count, device=byte_value.device, dtype=torch.int64)
-    return ((byte_value.unsqueeze(-1) >> shifts) & 0x01).to(torch.int8)
+    # E6M2 的全部 256 个值都位于 FP32 正常数范围。
+    fp32_exponent_bias, fp32_mantissa_bits = 127, 23
+    fp32_bits = ((exp + fp32_exponent_bias - HIF4_SCALE_BIAS) << fp32_mantissa_bits) | (
+        mant << (fp32_mantissa_bits - HIF4_SCALE_MANTISSA_BITS)
+    )
+    return fp32_bits.view(torch.float32)
 
 
 def unpack_hif4_scales(
@@ -110,6 +104,7 @@ def unpack_hif4_scales(
     ``packed_scale`` 形状 ``[out, in // block_size]``（fp32，位域存储）。
     ``L1``: ``[out, groups]`` 浮点；``L2``: ``[out, groups, 8]`` int（指数 0/1）；
     ``L3``: ``[out, groups, 16]`` int（指数 0/1）。
+    全部操作留在输入设备；CPU 输入也保持支持，不进行 CPU/NPU 往返。
     """
     # HiF4 的三级缩放布局是块内固定的 [8, 2, 4]，只对 64 值块有定义
     if block_size != HIF4_BLOCK_SIZE:
@@ -117,18 +112,12 @@ def unpack_hif4_scales(
     if packed_scale.dtype != torch.float32:
         raise ValueError(f"packed scale must be float32 bit pattern, got {packed_scale.dtype}")
 
-    # 位域解包放在 CPU：NPU 后端对"张量位移张量"不支持（aclnnRightShift 161002），
-    # 而 scale 体积很小（[out, in/64]），CPU 解完再搬回原 device，开销可忽略。
-    device = packed_scale.device
-    bits = packed_scale.detach().to("cpu").contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    # 使用标量位移，避免 NPU 不支持的“张量位移张量”；保留 NaN 位容器原位型。
+    bits = packed_scale.detach().contiguous().view(torch.int32)
     l1 = _e6m2_to_float(bits & 0xFF)
-    l2_byte = (bits >> 8) & 0xFF
-    l3_u16 = (bits >> 16) & 0xFFFF
-    l2 = _unpack_e1_bits(l2_byte, HIF4_L2_GROUPS)
-    l3_low = _unpack_e1_bits(l3_u16 & 0xFF, HIF4_L2_GROUPS)
-    l3_high = _unpack_e1_bits((l3_u16 >> 8) & 0xFF, HIF4_L2_GROUPS)
-    l3 = torch.cat([l3_low, l3_high], dim=-1)
-    return l1.to(device), l2.to(device), l3.to(device)
+    fields = torch.stack(((bits >> 8) & 0xFF, (bits >> 16) & 0xFF, (bits >> 24) & 0xFF), dim=-1)
+    flags = torch.stack([(fields >> bit) & 1 for bit in range(HIF4_L2_GROUPS)], dim=-1).to(torch.int8)
+    return l1, flags[..., 0, :], flags[..., 1:, :].flatten(-2)
 
 
 def _check_decoded_scale(scale: torch.Tensor) -> torch.Tensor:
@@ -197,11 +186,13 @@ def dequantize_hif4_weight_stack(
     packed_scale: torch.Tensor,
     block_size: int = HIF4_BLOCK_SIZE,
     dtype: torch.dtype = torch.bfloat16,
+    device: torch.device | str | None = None,
 ) -> torch.Tensor:
     """逐专家还原 MoE 的 fused 权重栈 ``[E, out, in // 2] -> [E, out, in]``。
 
-    与 :func:`dequantize_hif4_weight` 的区别只是多了一个 expert 维；按专家逐个
-    还原，避免在 bf16 结果之外再额外持有一份整栈的 FP32 中间量。
+    按专家逐个还原，避免持有整栈 FP32 中间量。物理存储预先使用 BF16 MoE
+    后处理所需的 [E, in, out] 布局，再返回逻辑 [E, out, in] 视图；后续转置
+    为连续张量时复用这块存储，避免额外分配整栈 BF16 副本。
     """
     if packed_weight.dim() != 3:
         raise ValueError(f"packed MoE weight must be 3-D [E, out, in//2], got shape {tuple(packed_weight.shape)}")
@@ -214,15 +205,16 @@ def dequantize_hif4_weight_stack(
         )
 
     in_features = packed_in * HIF4_MANTISSA_PER_BYTE
-    resolved = torch.empty((num_experts, out_features, in_features), dtype=dtype, device=packed_weight.device)
+    target_device = packed_weight.device if device is None else torch.device(device)
+    resolved = torch.empty((num_experts, in_features, out_features), dtype=dtype, device=target_device)
     for expert in range(num_experts):
         resolved[expert] = dequantize_hif4_weight(
-            packed_weight[expert],
-            packed_scale[expert],
+            packed_weight[expert].to(target_device),
+            packed_scale[expert].to(target_device),
             block_size=block_size,
             dtype=dtype,
-        )
-    return resolved
+        ).transpose(0, 1)
+    return resolved.transpose(1, 2)
 
 
 __all__ = [

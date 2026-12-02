@@ -287,3 +287,81 @@ def test_strided_page_write_skips_padding_and_keeps_scale_plane(monkeypatch):
     backend.write_cache(*pack_hif4_key(keys), torch.tensor([2, -1]), torch.tensor([[1, 0], [-1, 1]]))
     torch.testing.assert_close(unpack_hif4_key(data[1, :1], scales[1, :1]), fake_quant_hif4_activation(keys[:1]))
     assert torch.count_nonzero(backing[[0, 2]]) == 0
+
+
+@pytest.mark.parametrize("strided", [False, True])
+def test_cache_slot_reuse_updates_both_planes_and_preserves_other_tokens(monkeypatch, strided):
+    backend = _backend()
+    if strided:
+        backing = torch.full((3, 144), 17, dtype=torch.uint8)
+        cache = (backing[:, :128].view(3, 2, 1, 64), backing[:, 128:].view(3, 2, 1, 8))
+    else:
+        cache = _cache(3, 2)
+    backend.k_cache = SimpleNamespace(kv_cache=cache)
+
+    def scatter(destination, slots, updates):
+        if strided:
+            destination[slots[:, 0], slots[:, 1]] = updates
+        else:
+            destination[slots.flatten().long()] = updates
+
+    monkeypatch.setattr(indexer_module.DeviceOperator, "scatter_cache", staticmethod(scatter))
+    generator = torch.Generator().manual_seed(61)
+    keys = torch.randn(2, 1, 128, generator=generator).bfloat16()
+    for step, amplitude in enumerate((1, 64, 0.03125)):
+        before = tuple(component.clone() for component in cache)
+        values = keys * amplitude
+        slots = torch.tensor([2, -1 if step else 5])
+        scatter_ids = torch.stack((slots // 2, slots % 2), dim=-1) if strided else None
+        codes, scales = pack_hif4_key(values)
+        backend.write_cache(codes, scales, slots, scatter_ids)
+        for plane, update, previous in zip(cache, (codes, scales), before):
+            expected = previous.clone()
+            for token, slot in enumerate(slots.tolist()):
+                if slot >= 0:
+                    expected[slot // 2, slot % 2] = update[token]
+            assert torch.equal(plane, expected)
+        torch.testing.assert_close(
+            unpack_hif4_key(cache[0][1, :1], cache[1][1, :1]),
+            fake_quant_hif4_activation(values[:1]),
+            rtol=0,
+            atol=0,
+        )
+
+
+def test_all_padding_slots_do_not_call_scatter(monkeypatch):
+    backend = _backend()
+    cache = _cache(2, 2)
+    backend.k_cache = SimpleNamespace(kv_cache=cache)
+    forbidden = Mock(side_effect=AssertionError("Padding must never write either cache plane"))
+    monkeypatch.setattr(indexer_module.DeviceOperator, "scatter_cache", forbidden)
+    backend.write_cache(*pack_hif4_key(_values()), torch.tensor([-1, -1]))
+    forbidden.assert_not_called()
+    assert all(torch.count_nonzero(plane) == 0 for plane in cache)
+
+
+def test_dense_hadamard_precedes_quantization_and_history_is_not_requantized(monkeypatch):
+    backend = _backend()
+    hadamard = torch.ones(1, 1)
+    for _ in range(7):
+        hadamard = torch.cat((torch.cat((hadamard, hadamard), 1), torch.cat((hadamard, -hadamard), 1)), 0)
+    backend.q_hadamard = (hadamard / 128**0.5).bfloat16()
+    generator = torch.Generator().manual_seed(67)
+    q_input = torch.randn(3, 32, 128, generator=generator).bfloat16()
+    k_input = torch.randn(3, 1, 128, generator=generator).bfloat16()
+    weights = torch.rand(3, 32, generator=generator).bfloat16()
+    backend._project_q = Mock(return_value=q_input)
+    backend._project_k = Mock(return_value=(k_input, weights))
+    q, _, _ = backend._forward_q(q_input, q_input, q_input, q_input)
+    codes, scales, _ = backend.forward_k(k_input, k_input, k_input)
+    expected_q = fake_quant_hif4_activation(q_input @ backend.q_hadamard)
+    expected_k = fake_quant_hif4_activation(k_input @ backend.q_hadamard)
+    torch.testing.assert_close(q, expected_q, rtol=0, atol=0)
+    torch.testing.assert_close(unpack_hif4_key(codes, scales), expected_k, rtol=0, atol=0)
+    assert not torch.equal(expected_q, fake_quant_hif4_activation(q_input) @ backend.q_hadamard)
+    before = codes.clone(), scales.clone()
+    decoded, table = decode_hif4_pages(codes.unsqueeze(0), scales.unsqueeze(0), torch.tensor([[0]]), torch.tensor([3]))
+    actual_scores = (q.float() @ decoded[table[0]].reshape(3, 128).float().T).relu()
+    reference_scores = (expected_q.float() @ expected_k[:, 0].float().T).relu()
+    torch.testing.assert_close(actual_scores, reference_scores, rtol=0, atol=0)
+    assert torch.equal(codes, before[0]) and torch.equal(scales, before[1])

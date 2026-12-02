@@ -54,6 +54,14 @@ from ..base import (
 from ..registry import register_scheme
 
 
+def _mxfp8_group_size(quant_description: dict[str, Any]) -> int:
+    # Mixed HiF4 exports use 64 in checkpoint-wide metadata, while MXFP8
+    # tensors retain their native 32-element scale blocks.
+    if any(tag in ("W4A4_HIFP4", "W4A8_HIFP4_MXFP8") for tag in quant_description.values()):
+        return 32
+    return quant_description.get("group_size", 32)
+
+
 @register_scheme("W8A8_MXFP8", "linear")
 class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
     """Linear method for Ascend W8A8_MXFP8 (Microscaling FP8) quantization.
@@ -80,7 +88,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
         quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = quant_description.get("group_size", 32)
+        self.group_size = _mxfp8_group_size(quant_description)
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
 
     def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
@@ -376,7 +384,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
         quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-        self.group_size = quant_description.get("group_size", 32)
+        self.group_size = _mxfp8_group_size(quant_description)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
 

@@ -57,3 +57,38 @@ def test_simulation_rejects_graph_and_context_parallelism(monkeypatch):
     runtime.parallel_config.decode_context_parallel_size = 2
     with pytest.raises(ValueError, match="context parallelism"):
         QuantizationSimulationConfig(indexer_hif4=True).validate_runtime(runtime)
+
+
+@pytest.mark.parametrize("option", ["hif4_weights", "indexer_hif4"])
+@pytest.mark.parametrize("invalid", ["hardware", "dtype", "lora"])
+def test_each_opt_in_rejects_unsupported_runtime(monkeypatch, option, invalid):
+    monkeypatch.setattr(ascend_config, "is_950", lambda: invalid != "hardware")
+    runtime = _runtime()
+    if invalid == "dtype":
+        runtime.model_config.dtype = torch.float16
+    if invalid == "lora":
+        runtime.lora_config = object()
+    with pytest.raises(ValueError, match="LoRA" if invalid == "lora" else "Ascend 950"):
+        QuantizationSimulationConfig(**{option: True}).validate_runtime(runtime)
+
+
+def test_weight_only_opt_in_does_not_claim_to_enable_indexer_simulation(monkeypatch):
+    monkeypatch.setattr(ascend_config, "is_950", lambda: True)
+    runtime = _runtime()
+    runtime.attention_config.indexer_kv_dtype = "fp8"
+    runtime.model_config.hf_config.model_type = "another_model"
+    config = QuantizationSimulationConfig(hif4_weights=True)
+    config.validate_runtime(runtime)
+    assert not config.indexer_hif4 and runtime.attention_config.indexer_kv_dtype == "fp8"
+
+
+def test_indexer_rejects_non_k31_model_and_prefill_parallelism(monkeypatch):
+    monkeypatch.setattr(ascend_config, "is_950", lambda: True)
+    runtime = _runtime()
+    runtime.model_config.hf_config.model_type = "kimi_k3"
+    with pytest.raises(ValueError, match="Kimi K3.1 only"):
+        QuantizationSimulationConfig(indexer_hif4=True).validate_runtime(runtime)
+    runtime.model_config.hf_config.model_type = "kimi_k31"
+    runtime.parallel_config.prefill_context_parallel_size = 2
+    with pytest.raises(ValueError, match="context parallelism"):
+        QuantizationSimulationConfig(indexer_hif4=True).validate_runtime(runtime)

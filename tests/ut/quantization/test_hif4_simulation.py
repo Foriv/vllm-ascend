@@ -122,6 +122,18 @@ def test_weight_expert_stack_preserves_nibble_order_and_sign():
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
+def test_expert_stack_reuses_storage_for_bf16_moe_transpose():
+    weight = torch.randint(0, 256, (2, 3, 32), generator=torch.Generator().manual_seed(41), dtype=torch.uint8)
+    scale = torch.full((2, 3, 1), 0xC0, dtype=torch.int32).view(torch.float32)
+    expected = torch.stack([dequantize_hif4_weight(weight[i], scale[i]) for i in range(2)])
+    decoded = dequantize_hif4_weight_stack(weight, scale)
+    torch.testing.assert_close(decoded, expected, rtol=0, atol=0)
+    # This is the actual layout preparation used by the BF16 MoE delegate.
+    prepared = decoded.transpose(1, 2).contiguous()
+    assert prepared.data_ptr() == decoded.data_ptr()
+    torch.testing.assert_close(prepared, expected.transpose(1, 2), rtol=0, atol=0)
+
+
 def test_weight_scale_shape_mismatch_fails_before_forward():
     with pytest.raises(ValueError, match="does not match weight"):
         dequantize_hif4_weight(torch.zeros(2, 32, dtype=torch.uint8), torch.zeros(2, 2))
