@@ -82,7 +82,7 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
             scale.copy_(exported_scale)
             torch.testing.assert_close(scale, exported_scale)
 
-    def test_non_hif4_checkpoint_preserves_configured_group_size(self):
+    def test_non_hif4_checkpoint_uses_native_mxfp8_scale_blocks(self):
         config = create_mock_vllm_config()
         config.quant_config.quant_description = {"group_size": 64, "dense.weight": "W8A8_MXFP8"}
         with patch(
@@ -90,7 +90,10 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
             return_value=config,
         ):
             scheme = AscendW8A8MXFP8DynamicLinearMethod()
-        self.assertEqual(scheme.get_pergroup_param(7168, 2, torch.bfloat16)["weight_scale"].shape, (2, 112))
+        exported_scale = torch.arange(448).reshape(2, 224).to(torch.uint8)
+        scale = scheme.get_pergroup_param(7168, 2, torch.bfloat16)["weight_scale"]
+        scale.copy_(exported_scale)
+        torch.testing.assert_close(scale, exported_scale)
 
     def test_get_weight_various_input_sizes(self):
         sizes = [(128, 64), (512, 256), (1024, 512)]
@@ -525,17 +528,19 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.addCleanup(mega_moe.stop)
         mega_moe.start()
 
-    def test_mixed_hif4_metadata_loads_mxfp8_expert_scales(self):
+    def test_checkpoint_metadata_does_not_change_mxfp8_expert_scale_blocks(self):
         config = create_mock_vllm_config()
-        config.quant_config.quant_description = {"group_size": 64, "other.weight": "W4A4_HIFP4"}
-        with patch(
-            "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
-            return_value=config,
-        ):
-            scheme = AscendW8A8MXFP8DynamicFusedMoEMethod()
-        scales = scheme.get_dynamic_quant_param(2, 64, 128, torch.bfloat16)
-        scales["w13_weight_scale"].copy_(torch.ones(2, 128, 4, dtype=torch.uint8))
-        scales["w2_weight_scale"].copy_(torch.ones(2, 128, 2, dtype=torch.uint8))
+        for tag in ("W4A4_HIFP4", "W4A8_HIFP4_MXFP8", "W8A8_MXFP8"):
+            with self.subTest(tag=tag):
+                config.quant_config.quant_description = {"group_size": 64, "other.weight": tag}
+                with patch(
+                    "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
+                    return_value=config,
+                ):
+                    scheme = AscendW8A8MXFP8DynamicFusedMoEMethod()
+                scales = scheme.get_dynamic_quant_param(2, 64, 128, torch.bfloat16)
+                scales["w13_weight_scale"].copy_(torch.ones(2, 128, 4, dtype=torch.uint8))
+                scales["w2_weight_scale"].copy_(torch.ones(2, 128, 2, dtype=torch.uint8))
 
     def test_expert_lists_follow_upstream_eplb_configuration(self):
         for enable_eplb in (False, True):
