@@ -38,7 +38,7 @@ def test_linear_loader_decodes_weight_and_preserves_activation(monkeypatch):
     layer = torch.nn.Module()
     layer.weight = _parameter(torch.full((2, 32), 0xA3, dtype=torch.uint8))
     # EA=1, EB=EC=0. Global MXFP group_size=32 must not affect allocation.
-    layer.weight_scale = _parameter(torch.full((2, 1), -1073741824, dtype=torch.int32).view(torch.float32))
+    layer.weight_scale = _parameter(torch.full((2, 1), 0xC0, dtype=torch.int32).view(torch.float32))
     scheme.process_weights_after_loading(layer)
     expected = torch.tensor([0.75, -0.5], dtype=torch.bfloat16).repeat(2, 32)
     torch.testing.assert_close(layer.weight, expected, rtol=0, atol=0)
@@ -54,8 +54,8 @@ def test_moe_loader_delegates_layout_and_bf16_forward(monkeypatch):
     layer = torch.nn.Module()
     layer.w13_weight = _parameter(torch.full((2, 128, 32), 0x11, dtype=torch.uint8))
     layer.w2_weight = _parameter(torch.full((2, 64, 32), 0x11, dtype=torch.uint8))
-    layer.w13_weight_scale = _parameter(torch.full((2, 128, 1), -1073741824, dtype=torch.int32).view(torch.float32))
-    layer.w2_weight_scale = _parameter(torch.full((2, 64, 1), -1073741824, dtype=torch.int32).view(torch.float32))
+    layer.w13_weight_scale = _parameter(torch.full((2, 128, 1), 0xC0, dtype=torch.int32).view(torch.float32))
+    layer.w2_weight_scale = _parameter(torch.full((2, 64, 1), 0xC0, dtype=torch.int32).view(torch.float32))
     delegate = Mock()
 
     def check_decoded_weights(module):

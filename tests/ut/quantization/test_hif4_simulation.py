@@ -91,18 +91,31 @@ def test_activation_uses_reused_examples_half_away_rounding():
 
 
 def test_weight_scale_nan_bit_container_is_preserved():
-    packed = torch.tensor([[0x7FFF5FEF]], dtype=torch.int32).view(torch.float32)
+    packed = torch.tensor([[0x7FFF5FC0]], dtype=torch.int32).view(torch.float32)
     assert torch.isnan(packed).all()
     weight = torch.full((1, 32), 0x11, dtype=torch.uint8)
     result = dequantize_hif4_weight(weight, packed)
     assert torch.isfinite(result).all() and (result != 0).all()
-    # First value: code .25, EA=1.75*2^-17, EB=EC=1.
-    assert result[0, 0] == 0.25 * (1.75 * 2.0**-17) * 4
+    # First value: code .25, EA=1, EB=EC=1.
+    assert result[0, 0] == 1
+
+
+@pytest.mark.parametrize("level,bit", [(2, i) for i in range(8)] + [(3, i) for i in range(16)])
+def test_modelslim_little_endian_scale_subblock_order(level, bit):
+    # ModelSlim e8e24e72 packs EA into the low byte, then EB, then EC.
+    # Set one local scale bit, independently identifying the affected values.
+    shift = (8 if level == 2 else 16) + bit
+    packed = torch.tensor([[0xC0 | (1 << shift)]], dtype=torch.int64).to(torch.int32).view(torch.float32)
+    result = dequantize_hif4_weight(torch.full((1, 32), 0x11, dtype=torch.uint8), packed)
+    expected = torch.full((1, 64), 0.25, dtype=torch.bfloat16)
+    span = 8 if level == 2 else 4
+    expected[0, bit * span : (bit + 1) * span] *= 2
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 def test_weight_expert_stack_preserves_nibble_order_and_sign():
     # EA=1 (E6M2 code 0xc0), EB=EC=0.
-    scale = torch.tensor([[-1073741824]], dtype=torch.int32).view(torch.float32)
+    scale = torch.tensor([[0xC0]], dtype=torch.int32).view(torch.float32)
     weight = torch.full((1, 32), 0xA3, dtype=torch.uint8)
     result = dequantize_hif4_weight_stack(weight.unsqueeze(0).repeat(2, 1, 1), scale.unsqueeze(0).repeat(2, 1, 1))
     expected = torch.tensor([0.75, -0.5], dtype=torch.bfloat16).repeat(2, 1, 32)
@@ -114,15 +127,15 @@ def test_weight_scale_shape_mismatch_fails_before_forward():
         dequantize_hif4_weight(torch.zeros(2, 32, dtype=torch.uint8), torch.zeros(2, 2))
 
 
-def test_private_weight_decoder_preserves_subblock_order():
+def test_modelslim_weight_decoder_preserves_subblock_order():
     expected = torch.full((1, 64), 0.9375, dtype=torch.bfloat16)
     expected[:, :8] = 1.875
     expected[:, 28:36] = 1.875
     expected[:, 56:] = 1.875
-    # ModelSlim weight layout: EA=0xc1; EB=0x81; EC low/high bytes=0x01/0x80.
+    # ModelSlim e8e24e72 layout: EA=0xc1; EB=0x81; EC=0x0180.
     weight = torch.full((1, 32), 0x33, dtype=torch.uint8)
     # Use explicit hexadecimal assembly so endian order is visible.
-    bits = torch.tensor([[(0xC1 << 24) | (0x81 << 16) | 0x8001]], dtype=torch.int64).int().view(torch.float32)
+    bits = torch.tensor([[(0x0180 << 16) | (0x81 << 8) | 0xC1]], dtype=torch.int64).int().view(torch.float32)
     torch.testing.assert_close(dequantize_hif4_weight(weight, bits), expected, rtol=0, atol=0)
 
 

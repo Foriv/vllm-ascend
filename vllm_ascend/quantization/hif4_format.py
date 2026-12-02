@@ -22,15 +22,18 @@
 - 权重：每个值 4bit（bit3 符号 + 3bit 尾数索引），尾数表 [0, .25, .5, .75, 1, 1.25, 1.5, 1.75]；
   每字节存 2 个值，**低 nibble 在前**；
 - scale：每个 (输出通道, 64 值块) 一个 fp32，内部是 32bit 位域：
-    bit31..24  L1 = E6M2（exponent 6bit，bias 48；mantissa 2bit）
-    bit23..16  L2 = 8 × 1bit（大端序），bit j 对应第 j 个 8 值子块
-    bit15..0   L3 = 16 × 1bit（大端序），高字节对应后半块（l2 索引 1）
+    bit7..0    L1 = E6M2（exponent 6bit，bias 48；mantissa 2bit）
+    bit15..8   L2 = 8 × 1bit，低位对应靠前的 8 值子块
+    bit31..16  L3 = 16 × 1bit，低位对应靠前的 4 值子块
 - 反量化：``w = code * L1 * 2**L2 * 2**L3``，块内第 v 个值用 ``l2=v//8``、``l3=v//4``。
 
 注意：packed scale 的 fp32 只是**位容器**。合法位组合
-（``L1 字节 == 0x7F`` 且 L2 最高位为 1）会让 float32 数值视图呈现 NaN，
+（高位 L3 字节的特定位组合）会让 float32 数值视图呈现 NaN，
 这是打包的必然结果、**不是产物缺陷**；解码必须按位域做，不能按数值过滤，
-否则会把这类有效 scale 清零（K3 v11 实测约 8093 个块命中该位组合）。
+否则会把这类有效 scale 清零。
+
+这里匹配 ModelSlim br_hif_support_271120 的 e8e24e72 导出布局；
+私仓旧版的 scale 字节与位序不同，不能把两种布局的产物混用。
 
 本模块只负责「把产物还原成等价的高精度权重」，用于精度验证（伪量化路径）：
 不需要任何 NPU 算子，真实 4bit 计算 kernel 属于后续工作。
@@ -89,13 +92,13 @@ def _e6m2_to_float(bits: torch.Tensor) -> torch.Tensor:
 
 
 def _unpack_e1_bits(byte_value: torch.Tensor, count: int, offset: int = 0) -> torch.Tensor:
-    """把打包成整数的大端 1bit 序列拆成 (..., count) 的指数（0/1）。
+    """把低位在前的 1bit 序列拆成 (..., count) 的指数（0/1）。
 
     注意：这里的实现依赖"张量位移张量"。NPU 后端不支持该形式（会报
     ``aclnnRightShift 161002``），因此调用方必须传入 CPU 张量；标量位移在 NPU
     上是正常的，但为了统一，这个函数只用于 CPU 上的 scale 解包。
     """
-    shifts = torch.arange(offset + count - 1, offset - 1, -1, device=byte_value.device, dtype=torch.int64)
+    shifts = torch.arange(offset, offset + count, device=byte_value.device, dtype=torch.int64)
     return ((byte_value.unsqueeze(-1) >> shifts) & 0x01).to(torch.int8)
 
 
@@ -118,9 +121,9 @@ def unpack_hif4_scales(
     # 而 scale 体积很小（[out, in/64]），CPU 解完再搬回原 device，开销可忽略。
     device = packed_scale.device
     bits = packed_scale.detach().to("cpu").contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-    l1 = _e6m2_to_float((bits >> 24) & 0xFF)
-    l2_byte = (bits >> 16) & 0xFF
-    l3_u16 = bits & 0xFFFF
+    l1 = _e6m2_to_float(bits & 0xFF)
+    l2_byte = (bits >> 8) & 0xFF
+    l3_u16 = (bits >> 16) & 0xFFFF
     l2 = _unpack_e1_bits(l2_byte, HIF4_L2_GROUPS)
     l3_low = _unpack_e1_bits(l3_u16 & 0xFF, HIF4_L2_GROUPS)
     l3_high = _unpack_e1_bits((l3_u16 >> 8) & 0xFF, HIF4_L2_GROUPS)
@@ -132,7 +135,7 @@ def _check_decoded_scale(scale: torch.Tensor) -> torch.Tensor:
     """校验**解码后**的 scale 是否有限（兜底，正常产物不会触发）。
 
     注意：``packed_scale`` 是 fp32 **位容器**，数值视图里出现 NaN 是打包的必然结果
-    （E6M2 最高桶 ``f_u8=0x7F`` 且 L2 最高位为 1 时，bit30..23 恰好构成 0xFF 指数域），
+    （L3 的特定位组合会让 bit30..23 恰好构成 0xFF 指数域），
     **不能**在位域解码前清理，否则会把有效 scale 清零、把权重破坏掉。
     这里只对解码结果做有限性兜底。
     """
