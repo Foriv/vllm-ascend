@@ -4,21 +4,22 @@
 
 W4A4_HIFP4 and W4A8_HIFP4_MXFP8 describe checkpoint formats. This opt-in
 implementation simulates only their W4 weights: activations remain BF16.
-It does not provide A4/A8 activation rounding or 4-bit compute/memory savings.
+It does not provide A4/A8 activation rounding or native 4-bit compute.
+Packed weights stay resident; every call borrows reusable BF16 scratch.
 """
 
 from typing import Any
 
 import torch
 import torch.nn.functional as F
-from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.quantization.hif4_format import (
     HIF4_BLOCK_SIZE,
-    dequantize_hif4_weight,
+    dequantize_hif4_linear_into,
     dequantize_hif4_weight_stack,
 )
+from vllm_ascend.quantization.hif4_workspace import get_hif4_workspace
 
 from ..base import AscendLinearScheme, AscendMoEScheme, QuantType
 from ..registry import register_scheme
@@ -37,6 +38,28 @@ def _scale_columns(size: int) -> int:
     if size <= 0 or size % HIF4_BLOCK_SIZE:
         raise ValueError(f"HiF4 reduction dimension must be positive and divisible by 64, got {size}")
     return size // HIF4_BLOCK_SIZE
+
+
+def _validate_packed(weight: torch.Tensor, scale: torch.Tensor) -> None:
+    if weight.dtype != torch.uint8 or scale.dtype != torch.float32:
+        raise ValueError("Layerwise HiF4 requires packed uint8 weights and FP32 scale bit containers")
+    columns = _scale_columns(weight.shape[-1] * 2)
+    if scale.shape != (*weight.shape[:-1], columns) or weight.device != scale.device:
+        raise ValueError("Layerwise HiF4 weight/scale shapes or devices do not match")
+
+
+class _BF16LayerView:
+    """A call-scoped weight view; never register scratch on the real module."""
+
+    def __init__(self, layer, w13: torch.Tensor, w2: torch.Tensor) -> None:
+        self._layer = layer
+        self.w13_weight = w13
+        self.w2_weight = w2
+        self.w13_weight_list = None
+        self.w2_weight_list = None
+
+    def __getattr__(self, name):
+        return getattr(self._layer, name)
 
 
 @register_scheme("W4A4_HIFP4", "linear")
@@ -67,12 +90,16 @@ class AscendW4A4HiF4PseudoQuantLinearMethod(AscendLinearScheme):
     def apply(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None, tp_rank: int | None = 0
     ) -> torch.Tensor:
-        return F.linear(x, layer.weight, bias)
+        shape = (layer.weight.shape[0], layer.weight.shape[1] * 2)
+        workspace, locked = get_hif4_workspace(layer.weight.device, "linear")
+        with workspace.lease((shape,), locked=locked) as (weight,), torch.no_grad():
+            dequantize_hif4_linear_into(layer.weight, layer.weight_scale, weight)
+            return F.linear(x, weight, bias)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.weight.data = dequantize_hif4_weight(layer.weight.data, layer.weight_scale.data)
-        # Online checkpoint reload/weight switching is outside this simulation.
-        del layer.weight_scale
+        _validate_packed(layer.weight, layer.weight_scale)
+        workspace, locked = get_hif4_workspace(layer.weight.device, "linear")
+        workspace.reserve(((layer.weight.shape[0], layer.weight.shape[1] * 2),), locked=locked)
 
 
 @register_scheme("W4A4_HIFP4", "moe")
@@ -85,6 +112,11 @@ class AscendW4A4HiF4PseudoQuantFusedMoEMethod(AscendMoEScheme):
         _require_weight_simulation()
         self.group_size = HIF4_BLOCK_SIZE
         self._bf16_method: Any = None
+
+    @staticmethod
+    def _buffer_shapes(layer) -> tuple[tuple[int, ...], ...]:
+        # Same transposed ND layout as the existing BF16 MoE postprocessor.
+        return tuple((w.shape[0], w.shape[2] * 2, w.shape[1]) for w in (layer.w13_weight, layer.w2_weight))
 
     @staticmethod
     def get_weight(
@@ -123,12 +155,15 @@ class AscendW4A4HiF4PseudoQuantFusedMoEMethod(AscendMoEScheme):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         for name in ("w13_weight", "w2_weight"):
-            scale_name = f"{name}_scale"
-            decoded = dequantize_hif4_weight_stack(getattr(layer, name).data, getattr(layer, scale_name).data)
-            replace_parameter(layer, name, decoded)
-            delattr(layer, scale_name)
-        # Reuse current main's transpose, NZ and MoE communication preparation.
-        self._bf16_experts(layer).process_weights_after_loading(layer)
+            _validate_packed(getattr(layer, name), getattr(layer, f"{name}_scale"))
+        if layer.w13_weight.device != layer.w2_weight.device:
+            raise ValueError("HiF4 MoE matrices must reside on the same device")
+        workspace, locked = get_hif4_workspace(layer.w13_weight.device, "moe")
+        workspace.reserve(self._buffer_shapes(layer), locked=locked)
+        # The current Ascend delegate prepares ND by transposing each stack;
+        # decoding directly into [E,in,out] supplies that layout without a copy.
+        # Fused/NZ execution is rejected by the runtime config validator.
+        self._bf16_experts(layer)
 
     def apply(
         self,
@@ -139,11 +174,16 @@ class AscendW4A4HiF4PseudoQuantFusedMoEMethod(AscendMoEScheme):
         shared_experts: Any | None,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
-        return self._bf16_experts(layer).apply(
-            layer=layer,
-            x=x,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            shared_experts=shared_experts,
-            shared_experts_input=shared_experts_input,
-        )
+        workspace, locked = get_hif4_workspace(layer.w13_weight.device, "moe")
+        with workspace.lease(self._buffer_shapes(layer), locked=locked) as buffers, torch.no_grad():
+            for name, buffer in zip(("w13_weight", "w2_weight"), buffers):
+                dequantize_hif4_weight_stack(getattr(layer, name), getattr(layer, f"{name}_scale"), out=buffer)
+            view = _BF16LayerView(layer, *buffers)
+            return self._bf16_experts(layer).apply(
+                layer=view,
+                x=x,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                shared_experts=shared_experts,
+                shared_experts_input=shared_experts_input,
+            )

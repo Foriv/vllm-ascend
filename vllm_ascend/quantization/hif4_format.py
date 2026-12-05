@@ -187,12 +187,15 @@ def dequantize_hif4_weight_stack(
     block_size: int = HIF4_BLOCK_SIZE,
     dtype: torch.dtype = torch.bfloat16,
     device: torch.device | str | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """逐专家还原 MoE 的 fused 权重栈 ``[E, out, in // 2] -> [E, out, in]``。
 
     按专家逐个还原，避免持有整栈 FP32 中间量。物理存储预先使用 BF16 MoE
     后处理所需的 [E, in, out] 布局，再返回逻辑 [E, out, in] 视图；后续转置
     为连续张量时复用这块存储，避免额外分配整栈 BF16 副本。
+    ``out``可提供连续的物理布局[E,in,out]缓冲，用于跨层复用；返回值仍为
+    逻辑[E,out,in]视图，不改变压缩权重或scale的位模式。
     """
     if packed_weight.dim() != 3:
         raise ValueError(f"packed MoE weight must be 3-D [E, out, in//2], got shape {tuple(packed_weight.shape)}")
@@ -206,7 +209,18 @@ def dequantize_hif4_weight_stack(
 
     in_features = packed_in * HIF4_MANTISSA_PER_BYTE
     target_device = packed_weight.device if device is None else torch.device(device)
-    resolved = torch.empty((num_experts, in_features, out_features), dtype=dtype, device=target_device)
+    shape = (num_experts, in_features, out_features)
+    if out is None:
+        resolved = torch.empty(shape, dtype=dtype, device=target_device)
+    else:
+        if (
+            out.shape != shape
+            or out.dtype != dtype
+            or out.device != torch.device(target_device)
+            or not out.is_contiguous()
+        ):
+            raise ValueError("HiF4 output buffer must match the contiguous [experts, in, out] layout, device and dtype")
+        resolved = out
     for expert in range(num_experts):
         resolved[expert] = dequantize_hif4_weight(
             packed_weight[expert].to(target_device),
@@ -215,6 +229,27 @@ def dequantize_hif4_weight_stack(
             dtype=dtype,
         ).transpose(0, 1)
     return resolved.transpose(1, 2)
+
+
+def dequantize_hif4_linear_into(packed_weight: torch.Tensor, packed_scale: torch.Tensor, out: torch.Tensor) -> None:
+    """Fill reusable [out, in] BF16 storage with bounded row intermediates."""
+    if packed_weight.ndim != 2 or packed_scale.ndim != 2:
+        raise ValueError("HiF4 linear weights and scales must be matrices")
+    shape = (packed_weight.shape[0], packed_weight.shape[1] * HIF4_MANTISSA_PER_BYTE)
+    if (
+        out.shape != shape
+        or out.dtype != torch.bfloat16
+        or out.device != packed_weight.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("HiF4 linear output buffer has an incompatible shape, dtype, device or layout")
+    if packed_scale.shape != (shape[0], shape[1] // HIF4_BLOCK_SIZE) or packed_scale.device != out.device:
+        raise ValueError("HiF4 linear scale shape/device does not match its weight")
+    # Bound temporary FP32 tensors even for large shared-expert projections.
+    rows_per_chunk = 128
+    for start in range(0, shape[0], rows_per_chunk):
+        stop = min(start + rows_per_chunk, shape[0])
+        out[start:stop].copy_(dequantize_hif4_weight(packed_weight[start:stop], packed_scale[start:stop]))
 
 
 __all__ = [
@@ -229,4 +264,5 @@ __all__ = [
     "unpack_hif4_scales",
     "dequantize_hif4_weight",
     "dequantize_hif4_weight_stack",
+    "dequantize_hif4_linear_into",
 ]

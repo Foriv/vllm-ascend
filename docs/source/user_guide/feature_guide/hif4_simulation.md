@@ -8,8 +8,8 @@ memory or performance behavior. It is disabled by default.
 
 | Component | Implementation |
 | --------- | -------------- |
-| Routed experts | Decode ModelSlim HiF4 weights at load time; delegate layout preparation and execution to main's unquantized MoE implementation. |
-| Shared experts | Decode HiF4 weights at load time; execute BF16 Linear. |
+| Routed experts | Retain packed ModelSlim weights/scales; decode the executing layer into reusable BF16 ND workspace and delegate execution to main's unquantized MoE implementation. |
+| Shared experts | Retain packed weights/scales; decode each executing Linear into reusable BF16 workspace. |
 | Indexer | Apply Hadamard once to Q and each new K, then quantize to HiF4 and restore BF16. Write restored K to the ordinary BF16 cache and use BF16 Lightning Indexer. |
 | Main DSA | Existing main implementation; main KV cache dtype is independently configured. |
 
@@ -37,6 +37,39 @@ alone. `indexer_hif4=true` requires `indexer_kv_dtype=auto` and allocates BF16
 Indexer storage. Keeping `fp8`, `int8` or `mxfp4` for that argument raises an
 error instead of silently replacing a requested native cache format. The main
 `--kv-cache-dtype fp8` is unaffected.
+
+## Weight workspace lifetime
+
+Layerwise decoding is the default behavior of `hif4_weights=true`; there is no
+separate mode switch. Loading validates the packed parameters and registers
+maximum local layer sizes without expanding all layers to BF16. The worker's
+workspace manager owns one routed-expert workspace (w13/w2) and a separate
+Linear workspace, shared across layers and forward calls. The separate Linear
+workspace allows a shared expert to run inside a routed-expert call.
+
+Each call fills those buffers using the existing torch decoder and small ops.
+The routed buffers already have the `[experts, in, out]` ND layout consumed by
+the BF16 delegate. A call-scoped layer view supplies them without replacing the
+real module's uint8 weights or FP32 scale bit containers. No decoded weights
+remain attached to individual layers. Buffers themselves stay allocated for
+reuse; they are not cleared with `empty_cache()` after every layer. Warmup must
+allocate them before the workspace manager is locked.
+
+Device events order reuse after previously queued compute, including a change
+of execution stream. Overlapping host calls to the same workspace fail rather
+than overwrite a live buffer. This is currently limited to eager, non-fused ND
+execution: use `enable_fused_mc2=0` and `weight_nz_mode=0` or `1` (the defaults
+already satisfy this). Shared-expert stream overlap, DBO, context parallelism,
+EPLB/force-EPLB, mix placement, CPU/expert offload, online RL weight updates,
+sleep mode and speculative decoding are rejected. They need separate lifetime
+and layout integration before use with this path.
+
+Memory includes all packed weights/scales, other resident weights, the largest
+local routed buffers plus the largest Linear buffer, decoder temporaries and
+normal inference/KV/communication allocations. This does not make a checkpoint
+fit on devices whose total memory cannot hold even the packed resident weights.
+Every forward decodes weights again; lower resident memory does not imply
+native 4-bit throughput. CPU checks do not establish the real NPU peak or speed.
 
 ## Numerical and execution boundaries
 
@@ -85,7 +118,7 @@ error instead of silently replacing a requested native cache format. The main
 - The initial scope is the base Kimi K3.1 Indexer with 128-dimensional heads,
   Ascend 950, BF16, eager mode, no context parallelism and no LoRA. Online weight
   reload/switching, expert offload and dynamic EPLB are outside the weight
-  simulation scope. Do not reuse the decoded parameters as a packed checkpoint.
+  simulation scope.
 
 ## Validation status
 
@@ -93,6 +126,13 @@ CPU tests cover known rounding examples, independent scalar-reference
 comparisons, empty/noncontiguous inputs, packed-weight sign/nibble layout and
 valid NaN scale bit patterns. Mocked integration tests check weight delegation,
 Indexer Q/K processing, BF16 cache persistence, original page-table reuse and fast-path selection.
+
+Layerwise weight tests compare outputs with a fully decoded CPU reference,
+verify unchanged packed parameters/NaN scale bits, reuse across different
+layers and forward calls, nested shared experts, the production BF16 delegate's
+GMM hooks with CPU device mocks, workspace-manager ownership/locking, exception
+recovery and stream-event ordering. NPU execution, memory peaks, long-running
+service behavior and throughput for this layerwise path remain unverified.
 
 Targeted Ascend 950PR checks with torch-npu 2.10.0.post7 also exercise actual
 NPU Q rounding, K packing/unpacking, and referenced-page decoding. They compare

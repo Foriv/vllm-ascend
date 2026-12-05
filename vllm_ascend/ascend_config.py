@@ -505,6 +505,19 @@ class QuantizationSimulationConfig:
             raise ValueError("HiF4 simulation currently requires --enforce-eager; ACL Graph is not supported.")
         if vc.lora_config is not None:
             raise ValueError("HiF4 simulation does not support LoRA.")
+        if self.hif4_weights:
+            pc = vc.parallel_config
+            if getattr(pc, "enable_dbo", False) or getattr(pc, "enable_eplb", False):
+                raise ValueError("Layerwise HiF4 does not support DBO or EPLB")
+            if pc.prefill_context_parallel_size != 1 or pc.decode_context_parallel_size != 1:
+                raise ValueError("Layerwise HiF4 does not support context parallelism")
+            offload = vc.offload_config
+            if offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size:
+                raise ValueError("Layerwise HiF4 does not support CPU weight offload")
+            if getattr(vc.model_config, "enable_sleep_mode", False):
+                raise ValueError("Layerwise HiF4 does not support sleep mode")
+            if getattr(vc, "speculative_config", None) is not None:
+                raise ValueError("Layerwise HiF4 does not yet support speculative decoding")
         if self.indexer_hif4:
             if vc.model_config.hf_config.model_type != "kimi_k31":
                 raise ValueError("Indexer HiF4 simulation currently supports Kimi K3.1 only.")
@@ -831,6 +844,17 @@ class AscendConfig:
             )
         return self
 
+    def validate_hif4_layerwise(self) -> None:
+        # The reusable buffers use ND; fused/NZ/overlapped paths have their own
+        # weight ownership and must not silently retain or race these buffers.
+        for name in ("enable_fused_mc2", "multistream_overlap_shared_expert", "enable_force_eplb", "mix_placement"):
+            if getattr(self, name):
+                raise ValueError(f"Layerwise HiF4 does not support {name}")
+        if self.weight_nz_mode == 2:
+            raise ValueError("Layerwise HiF4 uses BF16 ND weights; weight_nz_mode must be 0 or 1")
+        if self.expert_offload_config.enabled or self.rl_config.enabled:
+            raise ValueError("Layerwise HiF4 does not support expert offload or online RL weight updates")
+
     # ---- derivations + cross-config downgrades/mutex ----
     # Business validation: invoked explicitly by init_ascend_config (NOT a
     # pydantic after-validator). Preserves the original __init__ ordering —
@@ -839,6 +863,8 @@ class AscendConfig:
 
         vc = vllm_config
         self.quantization_simulation_config.validate_runtime(vc)
+        if self.quantization_simulation_config.hif4_weights:
+            self.validate_hif4_layerwise()
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:

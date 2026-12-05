@@ -87,7 +87,7 @@ experiments. Both fields default to `false`; ordinary inference is unchanged.
 
 | Name | Type | Default | Behavior |
 | ---- | ---- | ------- | -------- |
-| `quantization_simulation_config.hif4_weights` | bool | `false` | Permit weight-only simulation of ModelSlim `W4A4_HIFP4` and `W4A8_HIFP4_MXFP8` checkpoints. Decode HiF4 weights to BF16 at load time; MoE activations remain BF16. |
+| `quantization_simulation_config.hif4_weights` | bool | `false` | Permit weight-only simulation of ModelSlim `W4A4_HIFP4` and `W4A8_HIFP4_MXFP8` checkpoints. Keep packed weights resident and decode each executing layer into reusable BF16 workspace. Requires eager, non-fused ND execution; MoE activations remain BF16. |
 | `quantization_simulation_config.indexer_hif4` | bool | `false` | Apply a HiF4 quantize/dequantize round trip to Kimi K3.1 Indexer Q and each new K after Hadamard. Store restored K in the ordinary BF16 cache for BF16 Lightning Indexer. Requires `indexer_kv_dtype=auto`; the main KV cache remains independently configured. |
 
 The initial implementation requires Ascend 950, BF16, eager mode and no LoRA.

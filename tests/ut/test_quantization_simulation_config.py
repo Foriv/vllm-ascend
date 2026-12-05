@@ -18,11 +18,17 @@ def _runtime():
         lora_config=None,
         attention_config=SimpleNamespace(indexer_kv_dtype="auto"),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        offload_config=SimpleNamespace(
+            uva=SimpleNamespace(cpu_offload_gb=0), prefetch=SimpleNamespace(offload_group_size=0)
+        ),
     )
 
 
 def test_simulation_defaults_do_not_constrain_existing_runtime():
     QuantizationSimulationConfig().validate_runtime(SimpleNamespace())
+    # Layerwise reuse is the HiF4 weight implementation, not another mode.
+    with pytest.raises(ValueError):
+        QuantizationSimulationConfig(hif4_weights_layerwise=True)
 
 
 def test_simulation_typed_options_and_main_cache_independence(monkeypatch):
@@ -92,3 +98,56 @@ def test_indexer_rejects_non_k31_model_and_prefill_parallelism(monkeypatch):
     runtime.parallel_config.prefill_context_parallel_size = 2
     with pytest.raises(ValueError, match="context parallelism"):
         QuantizationSimulationConfig(indexer_hif4=True).validate_runtime(runtime)
+
+
+@pytest.mark.parametrize("feature", ["enable_dbo", "enable_eplb", "cpu_offload", "prefetch", "sleep", "speculative"])
+def test_weight_simulation_rejects_unsupported_buffer_lifetimes(monkeypatch, feature):
+    monkeypatch.setattr(ascend_config, "is_950", lambda: True)
+    runtime = _runtime()
+    if feature in ("enable_dbo", "enable_eplb"):
+        setattr(runtime.parallel_config, feature, True)
+    elif feature == "cpu_offload":
+        runtime.offload_config.uva.cpu_offload_gb = 1
+    elif feature == "prefetch":
+        runtime.offload_config.prefetch.offload_group_size = 1
+    elif feature == "sleep":
+        runtime.model_config.enable_sleep_mode = True
+    else:
+        runtime.speculative_config = object()
+    with pytest.raises(ValueError, match="Layerwise HiF4"):
+        QuantizationSimulationConfig(hif4_weights=True).validate_runtime(runtime)
+
+
+@pytest.mark.parametrize(
+    "feature",
+    [
+        "enable_fused_mc2",
+        "multistream_overlap_shared_expert",
+        "enable_force_eplb",
+        "mix_placement",
+        "weight_nz_mode",
+        "expert_offload",
+        "rl",
+    ],
+)
+def test_weight_simulation_rejects_fused_or_nz_weight_ownership(feature):
+    config = SimpleNamespace(
+        enable_fused_mc2=0,
+        multistream_overlap_shared_expert=False,
+        enable_force_eplb=False,
+        mix_placement=False,
+        weight_nz_mode=1,
+        expert_offload_config=SimpleNamespace(enabled=False),
+        rl_config=SimpleNamespace(enabled=False),
+    )
+    ascend_config.AscendConfig.validate_hif4_layerwise(config)
+    if feature == "weight_nz_mode":
+        config.weight_nz_mode = 2
+    elif feature == "expert_offload":
+        config.expert_offload_config.enabled = True
+    elif feature == "rl":
+        config.rl_config.enabled = True
+    else:
+        setattr(config, feature, True)
+    with pytest.raises(ValueError, match="Layerwise HiF4"):
+        ascend_config.AscendConfig.validate_hif4_layerwise(config)
