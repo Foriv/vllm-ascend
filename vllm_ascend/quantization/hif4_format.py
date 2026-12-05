@@ -41,8 +41,6 @@
 
 from __future__ import annotations
 
-import warnings
-
 import torch
 
 HIF4_MANTISSA_STEP = 0.25
@@ -54,6 +52,9 @@ HIF4_SCALE_BIAS = 48
 HIF4_SCALE_MANTISSA_BITS = 2
 # 每个 uint8 里塞两个 4bit 尾数
 HIF4_MANTISSA_PER_BYTE = 2
+# Bound decoded elements per tile, not bytes or total workspace allocation.
+# Temporaries scale with this limit (or one row for a very wide matrix).
+HIF4_DECODE_TILE_ELEMENTS = 1 << 24
 
 
 def unpack_hif4_weight_indices(packed_weight: torch.Tensor) -> torch.Tensor:
@@ -120,25 +121,6 @@ def unpack_hif4_scales(
     return l1, flags[..., 0, :], flags[..., 1:, :].flatten(-2)
 
 
-def _check_decoded_scale(scale: torch.Tensor) -> torch.Tensor:
-    """校验**解码后**的 scale 是否有限（兜底，正常产物不会触发）。
-
-    注意：``packed_scale`` 是 fp32 **位容器**，数值视图里出现 NaN 是打包的必然结果
-    （L3 的特定位组合会让 bit30..23 恰好构成 0xFF 指数域），
-    **不能**在位域解码前清理，否则会把有效 scale 清零、把权重破坏掉。
-    这里只对解码结果做有限性兜底。
-    """
-    finite = torch.isfinite(scale)
-    if bool(finite.all()):
-        return scale
-    warnings.warn(
-        f"HiF4 解码后的 scale 含 {int((~finite).sum())} 个非有限值（非正常产物），已按 0 处理",
-        RuntimeWarning,
-        stacklevel=3,
-    )
-    return torch.nan_to_num(scale, nan=0.0)
-
-
 def dequantize_hif4_weight(
     packed_weight: torch.Tensor,
     packed_scale: torch.Tensor,
@@ -175,7 +157,10 @@ def dequantize_hif4_weight(
 
     scale = l1.unsqueeze(-1) * torch.exp2(l2_expanded) * torch.exp2(l3_expanded)
     scale = scale.reshape(out_features, in_features)
-    scale = _check_decoded_scale(scale)
+    # No device-to-host finite check: masked decoding constructs finite L1
+    # in [2**-48, 1.75*2**15]; L2/L3 each multiply it by 1 or 2. Thus scale
+    # <= 229376 for every packed bit pattern, including FP32 NaN containers.
+    # This preserves the previous decoder's 0xff-code behavior.
 
     weight = indices.to(torch.float32) * scale
     return weight.to(dtype)
@@ -197,6 +182,8 @@ def dequantize_hif4_weight_stack(
     ``out``可提供连续的物理布局[E,in,out]缓冲，用于跨层复用；返回值仍为
     逻辑[E,out,in]视图，不改变压缩权重或scale的位模式。
     """
+    if block_size != HIF4_BLOCK_SIZE:
+        raise ValueError(f"HiF4 block_size must be {HIF4_BLOCK_SIZE}, got {block_size}")
     if packed_weight.dim() != 3:
         raise ValueError(f"packed MoE weight must be 3-D [E, out, in//2], got shape {tuple(packed_weight.shape)}")
     if packed_scale.dim() != 3:
@@ -221,13 +208,27 @@ def dequantize_hif4_weight_stack(
         ):
             raise ValueError("HiF4 output buffer must match the contiguous [experts, in, out] layout, device and dtype")
         resolved = out
-    for expert in range(num_experts):
-        resolved[expert] = dequantize_hif4_weight(
-            packed_weight[expert].to(target_device),
-            packed_scale[expert].to(target_device),
-            block_size=block_size,
-            dtype=dtype,
-        ).transpose(0, 1)
+    if in_features <= 0 or in_features % block_size or packed_scale.shape[2] != in_features // block_size:
+        raise ValueError("HiF4 MoE reduction dimension/scale groups do not match")
+    # Batch small experts; split a large expert into row tiles. Never flatten
+    # a whole noncontiguous stack (which could allocate a full-sized copy).
+    rows_per_tile = max(1, HIF4_DECODE_TILE_ELEMENTS // in_features)
+    experts_per_tile = max(1, rows_per_tile // max(1, out_features))
+    for expert in range(0, num_experts, experts_per_tile):
+        stop_expert = min(expert + experts_per_tile, num_experts)
+        for row in range(0, out_features, rows_per_tile):
+            stop_row = min(row + rows_per_tile, out_features)
+            weight_tile = packed_weight[expert:stop_expert, row:stop_row].to(target_device)
+            scale_tile = packed_scale[expert:stop_expert, row:stop_row].to(target_device)
+            decoded = dequantize_hif4_weight(
+                weight_tile.reshape(-1, packed_in),
+                scale_tile.reshape(-1, packed_scale.shape[2]),
+                block_size=block_size,
+                dtype=dtype,
+            )
+            resolved[expert:stop_expert, :, row:stop_row].copy_(
+                decoded.view(stop_expert - expert, stop_row - row, in_features).transpose(1, 2)
+            )
     return resolved.transpose(1, 2)
 
 
@@ -246,7 +247,7 @@ def dequantize_hif4_linear_into(packed_weight: torch.Tensor, packed_scale: torch
     if packed_scale.shape != (shape[0], shape[1] // HIF4_BLOCK_SIZE) or packed_scale.device != out.device:
         raise ValueError("HiF4 linear scale shape/device does not match its weight")
     # Bound temporary FP32 tensors even for large shared-expert projections.
-    rows_per_chunk = 128
+    rows_per_chunk = max(1, HIF4_DECODE_TILE_ELEMENTS // max(1, shape[1]))
     for start in range(0, shape[0], rows_per_chunk):
         stop = min(start + rows_per_chunk, shape[0])
         out[start:stop].copy_(dequantize_hif4_weight(packed_weight[start:stop], packed_scale[start:stop]))

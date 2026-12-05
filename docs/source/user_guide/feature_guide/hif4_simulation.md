@@ -48,6 +48,13 @@ Linear workspace, shared across layers and forward calls. The separate Linear
 workspace allows a shared expert to run inside a routed-expert call.
 
 Each call fills those buffers using the existing torch decoder and small ops.
+Expert matrices are decoded in tiles of at most 16,777,216 output elements
+(or one row for a wider matrix). Small experts share a tile; large experts
+are split by rows. Linear weights use the same element budget. This bounds
+temporary tensor sizes without decoding the entire model at once. The decoder
+does not extract a per-tile finite predicate on the host: its masked scale
+arithmetic is finite for every bit pattern under the existing format mapping.
+Packed FP32 NaN containers are still interpreted as bits, never sanitized.
 The routed buffers already have the `[experts, in, out]` ND layout consumed by
 the BF16 delegate. A call-scoped layer view supplies them without replacing the
 real module's uint8 weights or FP32 scale bit containers. No decoded weights
@@ -131,8 +138,23 @@ Layerwise weight tests compare outputs with a fully decoded CPU reference,
 verify unchanged packed parameters/NaN scale bits, reuse across different
 layers and forward calls, nested shared experts, the production BF16 delegate's
 GMM hooks with CPU device mocks, workspace-manager ownership/locking, exception
-recovery and stream-event ordering. NPU execution, memory peaks, long-running
-service behavior and throughput for this layerwise path remain unverified.
+recovery and stream-event ordering. Tiled decoding tests cover bounded tiles,
+noncontiguous inputs, all L1 codes and signed nibbles, bitwise equality against
+an independent CPU reference, and the absence of host scalar extraction.
+
+A targeted four-layer, 256-expert Kimi K3.1 run on four Ascend 950DT devices
+(TP4, eager, text only, maximum length 256, KV budget 128 MiB) completed four
+requests with 16 tokens each. Token IDs matched the prior layerwise decoder
+for these requests. Real-weight NPU samples also matched the CPU decoder
+bitwise. The second single request took 12.70 seconds versus 27.16 seconds
+before tiling/sync removal; the two-request batch took 14.28 versus 28.81
+seconds. Per-worker peak torch allocation increased from 10.24 to 10.52 GiB;
+the 3.98 GiB BF16 workspace was unchanged and reused. These are targeted
+observations, not a throughput benchmark or model accuracy assessment.
+Long-running service behavior, larger models, multimodal inputs, other
+parallel layouts and cross-stream stress remain unverified. Shutdown used
+the framework's forced child-process cleanup after its grace period and
+reported a shared-memory cleanup warning, despite the driver exiting zero.
 
 Targeted Ascend 950PR checks with torch-npu 2.10.0.post7 also exercise actual
 NPU Q rounding, K packing/unpacking, and referenced-page decoding. They compare
