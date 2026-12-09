@@ -220,7 +220,12 @@ def test_stream_event_orders_reuse_without_host_synchronization(monkeypatch):
             calls.append(("wait", self, event))
 
     stream = Stream()
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: stream, Event=Event), raising=False)
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(current_stream=lambda device: stream, Event=Event, is_current_stream_capturing=lambda: False),
+        raising=False,
+    )
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: calls.append(("lifetime", stream)))
     pool = HiF4Workspace(torch.device("cpu"))
     pool.reserve(((8,),), locked=False)
@@ -279,7 +284,12 @@ def test_event_failure_prevents_unsafe_reuse(monkeypatch, failure):
         def record(self, stream):
             raise RuntimeError("event recording failed")
 
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda d: stream, Event=BadEvent), raising=False)
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(current_stream=lambda d: stream, Event=BadEvent, is_current_stream_capturing=lambda: False),
+        raising=False,
+    )
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, s: None)
     pool = HiF4Workspace(torch.device("cpu"))
     pool.reserve(((4,),), locked=False)

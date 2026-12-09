@@ -38,6 +38,18 @@ Indexer storage. Keeping `fp8`, `int8` or `mxfp4` for that argument raises an
 error instead of silently replacing a requested native cache format. The main
 `--kv-cache-dtype fp8` is unaffected.
 
+For weight-only simulation, the experimental decode graph configuration is:
+
+```bash
+--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+--additional-config '{"quantization_simulation_config":{"hif4_weights":true,"indexer_hif4":false}}'
+```
+
+Do not combine this with `--enforce-eager`. Prefill remains eager. Piecewise
+graphs, compiler modes other than `NONE`, and Indexer HiF4 simulation in graphs
+are rejected. This configuration is not a claim that every model/backend or
+capture size has passed end-to-end validation.
+
 ## Weight workspace lifetime
 
 Layerwise decoding is the default behavior of `hif4_weights=true`; there is no
@@ -64,12 +76,22 @@ allocate them before the workspace manager is locked.
 
 Device events order reuse after previously queued compute, including a change
 of execution stream. Overlapping host calls to the same workspace fail rather
-than overwrite a live buffer. This is currently limited to eager, non-fused ND
-execution: use `enable_fused_mc2=0` and `weight_nz_mode=0` or `1` (the defaults
+than overwrite a live buffer. Eager and weight-only full decode graphs require
+non-fused ND execution: use `enable_fused_mc2=0` and `weight_nz_mode=0` or `1` (the defaults
 already satisfy this). Shared-expert stream overlap, DBO, context parallelism,
 EPLB/force-EPLB, mix placement, CPU/expert offload, online RL weight updates,
 sleep mode and speculative decoding are rejected. They need separate lifetime
 and layout integration before use with this path.
+
+For full decode graphs, the wrapper owns all registered HiF4 workspaces for
+the entire capture/replay. Replay does not execute Python layer leases, so it
+records a fresh completion event outside the graph. Captured layers reuse the
+already-warmed buffers on one stream without per-layer captured events. A
+failed capture/replay poisons those workspaces and requires restarting the worker.
+The decoder uses exact integer division/multiplication by powers of two in
+place of scalar tensor shifts: scalar shifts replayed incorrectly on the
+tested NPU stack. This changes neither packed formats nor decoded values and
+does not add host transfers or activation quantization.
 
 Memory includes all packed weights/scales, other resident weights, the largest
 local routed buffers plus the largest Linear buffer, decoder temporaries and
@@ -155,6 +177,24 @@ Long-running service behavior, larger models, multimodal inputs, other
 parallel layouts and cross-stream stress remain unverified. Shutdown used
 the framework's forced child-process cleanup after its grace period and
 reported a shared-memory cleanup warning, despite the driver exiting zero.
+
+A standalone single-950DT graph probe validates 4,096 scale bit patterns
+against an independent CPU bit-shift reference, including all 256 E6M2 codes
+and signed/NaN containers. Two-layer synthetic routed/shared computations
+capture two input shapes and match eager bitwise through eight changed-input
+replays, including tiled decoding and cross-stream replay followed by eager.
+Scratch addresses remain stable. This probe has no model attention or HCCL;
+it does not establish full-model graph correctness, accuracy or throughput.
+
+A subsequent single-950DT, TP1 check loaded the four-layer, 256-expert HiF4
+checkpoint with Indexer simulation disabled and both cache dtypes set to
+`auto`. `FULL_DECODE_ONLY`, compilation mode `NONE`, capture size 1, maximum
+length 128 and a 128 MiB KV budget completed capture and actual V2 replay.
+Two sequential requests generated eight tokens each; all token IDs matched
+an eager run of the same patched code and configuration. Both processes
+exited zero, with the framework's forced own-worker cleanup and semaphore
+warning at shutdown. This checks short text generation only: no speedup,
+full-logit equivalence, TP8, 93-layer or long-context acceptance is claimed.
 
 Targeted Ascend 950PR checks with torch-npu 2.10.0.post7 also exercise actual
 NPU Q rounding, K packing/unpacking, and referenced-page decoding. They compare

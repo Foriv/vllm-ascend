@@ -21,6 +21,7 @@ from vllm.platforms import current_platform
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.quantization.hif4_workspace import hif4_graph_execution
 
 from ..utils import super_kernel_scope, use_updatable_graph, weak_ref_tensors
 from .updatable_graph import (
@@ -164,7 +165,6 @@ class ACLGraphWrapper:
             return self.runnable(*args, **kwargs)
 
         forward_context = get_forward_context()
-        batch_descriptor = forward_context.batch_descriptor
         aclgraph_runtime_mode = forward_context.cudagraph_runtime_mode
 
         if aclgraph_runtime_mode == CUDAGraphMode.NONE or aclgraph_runtime_mode != self.runtime_mode:
@@ -175,6 +175,16 @@ class ACLGraphWrapper:
             # CUDAGraphWrapper when nesting multiple instances with different
             # runtime modes.
             return self.runnable(*args, **kwargs)
+
+        if get_ascend_config().quantization_simulation_config.hif4_weights:
+            if self.runtime_mode != CUDAGraphMode.FULL:
+                raise RuntimeError("Layerwise HiF4 requires a full decode ACL Graph")
+            with hif4_graph_execution():
+                return self._capture_or_replay(forward_context, *args, **kwargs)
+        return self._capture_or_replay(forward_context, *args, **kwargs)
+
+    def _capture_or_replay(self, forward_context, *args, **kwargs):
+        batch_descriptor = forward_context.batch_descriptor
 
         if batch_descriptor not in self.concrete_aclgraph_entries:
             # create a new entry for this batch descriptor

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.config import CompilationMode, CUDAGraphMode
 
 from vllm_ascend import ascend_config
 from vllm_ascend.ascend_config import QuantizationSimulationConfig
@@ -63,6 +64,20 @@ def test_simulation_rejects_graph_and_context_parallelism(monkeypatch):
     runtime.parallel_config.decode_context_parallel_size = 2
     with pytest.raises(ValueError, match="context parallelism"):
         QuantizationSimulationConfig(indexer_hif4=True).validate_runtime(runtime)
+
+
+@pytest.mark.parametrize("graph_mode", list(CUDAGraphMode))
+def test_weight_graph_requires_full_decode_without_compile(monkeypatch, graph_mode):
+    monkeypatch.setattr(ascend_config, "is_950", lambda: True)
+    runtime = _runtime()
+    runtime.model_config.enforce_eager = False
+    runtime.compilation_config = SimpleNamespace(mode=CompilationMode.NONE, cudagraph_mode=graph_mode)
+    config = QuantizationSimulationConfig(hif4_weights=True)
+    if graph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
+        config.validate_runtime(runtime)
+        runtime.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    with pytest.raises(ValueError, match="FULL_DECODE_ONLY"):
+        config.validate_runtime(runtime)
 
 
 @pytest.mark.parametrize("option", ["hif4_weights", "indexer_hif4"])

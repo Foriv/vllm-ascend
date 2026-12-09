@@ -502,7 +502,17 @@ class QuantizationSimulationConfig:
         if not is_950() or str(vc.model_config.dtype) != "torch.bfloat16":
             raise ValueError("HiF4 simulation currently requires Ascend 950 and model dtype bfloat16.")
         if not vc.model_config.enforce_eager:
-            raise ValueError("HiF4 simulation currently requires --enforce-eager; ACL Graph is not supported.")
+            from vllm.config import CompilationMode, CUDAGraphMode
+
+            if self.indexer_hif4:
+                raise ValueError("Indexer HiF4 simulation currently requires --enforce-eager.")
+            if (
+                vc.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+                or vc.compilation_config.mode != CompilationMode.NONE
+            ):
+                raise ValueError(
+                    "Layerwise HiF4 requires FULL_DECODE_ONLY with compilation mode NONE, or --enforce-eager."
+                )
         if vc.lora_config is not None:
             raise ValueError("HiF4 simulation does not support LoRA.")
         if self.hif4_weights:

@@ -118,6 +118,7 @@ class TestACLGraphWrapper(TestBase):
         self.mock_get_ascend_config = self.get_ascend_config_patcher.start()
         self.addCleanup(self.get_ascend_config_patcher.stop)
         self.mock_get_ascend_config.return_value.ascend_compilation_config.enable_super_kernel = False
+        self.mock_get_ascend_config.return_value.quantization_simulation_config.hif4_weights = False
 
         self.exit_stack = contextlib.ExitStack()
         self.addCleanup(self.exit_stack.close)
@@ -137,6 +138,12 @@ class TestACLGraphWrapper(TestBase):
 
         # Mock graph pool
         self.mock_graph_pool = MagicMock()
+        self.exit_stack.enter_context(
+            patch(
+                "vllm_ascend.compilation.acl_graph.current_platform.get_global_graph_pool",
+                return_value=self.mock_graph_pool,
+            )
+        )
 
         # Mock CUDAGraphOptions
         self.mock_cudagraph_options = MagicMock(spec=CUDAGraphOptions)
@@ -155,6 +162,30 @@ class TestACLGraphWrapper(TestBase):
         self.mock_forward_context.additional_kwargs = {}
         self.mock_forward_context.batch_descriptor = self.mock_batch_descriptor
         self.mock_forward_context.cudagraph_runtime_mode = CUDAGraphMode.FULL
+
+    def test_hif4_guard_wraps_capture_and_replay_dispatch(self):
+        self.mock_get_ascend_config.return_value.quantization_simulation_config.hif4_weights = True
+        events = []
+
+        @contextlib.contextmanager
+        def guard():
+            events.append("enter")
+            yield
+            events.append("exit")
+
+        wrapper = ACLGraphWrapper(self.mock_runnable, self.mock_vllm_config, CUDAGraphMode.FULL)
+        with (
+            patch.object(acl_graph, "get_forward_context", return_value=self.mock_forward_context),
+            patch.object(acl_graph, "hif4_graph_execution", guard),
+            patch.object(wrapper, "_capture_or_replay", side_effect=lambda *a, **kw: events.append("dispatch")),
+        ):
+            wrapper()
+            wrapper()
+            assert events == ["enter", "dispatch", "exit"] * 2
+            self.mock_forward_context.cudagraph_runtime_mode = CUDAGraphMode.NONE
+            wrapper()
+            assert len(events) == 6
+            self.mock_runnable.assert_called_once()
 
     @patch("vllm_ascend.compilation.acl_graph.current_platform")
     @patch("vllm_ascend.compilation.acl_graph.envs")

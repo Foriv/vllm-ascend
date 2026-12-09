@@ -66,7 +66,7 @@ def unpack_hif4_weight_indices(packed_weight: torch.Tensor) -> torch.Tensor:
         raise ValueError(f"packed weight must be integer, got {packed_weight.dtype}")
     packed = packed_weight.to(torch.int64) & 0xFF
     low = packed & 0x0F
-    high = (packed >> 4) & 0x0F
+    high = torch.div(packed, 16, rounding_mode="floor") & 0x0F
     out = torch.empty(
         (*packed.shape[:-1], packed.shape[-1] * 2),
         dtype=torch.int64,
@@ -87,12 +87,12 @@ def decode_hif4_weight(packed_weight: torch.Tensor) -> torch.Tensor:
 
 def _e6m2_to_float(bits: torch.Tensor) -> torch.Tensor:
     """直接构造 FP32 位型，避免设备 exp2 的近似误差。"""
-    exp = (bits >> HIF4_SCALE_MANTISSA_BITS) & 0x3F
+    exp = torch.div(bits, 1 << HIF4_SCALE_MANTISSA_BITS, rounding_mode="floor") & 0x3F
     mant = bits & 0x03
     # E6M2 的全部 256 个值都位于 FP32 正常数范围。
     fp32_exponent_bias, fp32_mantissa_bits = 127, 23
-    fp32_bits = ((exp + fp32_exponent_bias - HIF4_SCALE_BIAS) << fp32_mantissa_bits) | (
-        mant << (fp32_mantissa_bits - HIF4_SCALE_MANTISSA_BITS)
+    fp32_bits = ((exp + fp32_exponent_bias - HIF4_SCALE_BIAS) * (1 << fp32_mantissa_bits)) | (
+        mant * (1 << (fp32_mantissa_bits - HIF4_SCALE_MANTISSA_BITS))
     )
     return fp32_bits.view(torch.float32)
 
@@ -113,11 +113,16 @@ def unpack_hif4_scales(
     if packed_scale.dtype != torch.float32:
         raise ValueError(f"packed scale must be float32 bit pattern, got {packed_scale.dtype}")
 
-    # 使用标量位移，避免 NPU 不支持的“张量位移张量”；保留 NaN 位容器原位型。
+    # Integer floor division by 2**n is an arithmetic right shift, including
+    # negative int32 bit containers. Scalar shifts produced incorrect replay
+    # values on the target NPU stack; integer division preserves the bit fields
+    # in both eager and ACL Graph without host transfers or approximate exp2.
     bits = packed_scale.detach().contiguous().view(torch.int32)
     l1 = _e6m2_to_float(bits & 0xFF)
-    fields = torch.stack(((bits >> 8) & 0xFF, (bits >> 16) & 0xFF, (bits >> 24) & 0xFF), dim=-1)
-    flags = torch.stack([(fields >> bit) & 1 for bit in range(HIF4_L2_GROUPS)], dim=-1).to(torch.int8)
+    fields = torch.stack([torch.div(bits, 1 << shift, rounding_mode="floor") & 0xFF for shift in (8, 16, 24)], dim=-1)
+    flags = torch.stack(
+        [torch.div(fields, 1 << bit, rounding_mode="floor") & 1 for bit in range(HIF4_L2_GROUPS)], dim=-1
+    ).to(torch.int8)
     return l1, flags[..., 0, :], flags[..., 1:, :].flatten(-2)
 
 
