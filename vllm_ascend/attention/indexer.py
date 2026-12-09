@@ -679,16 +679,24 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         """
         indexer_k_cache = self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT]
         if getattr(self, "simulate_hif4", False):
-            # Drop padding rows before writing the simulated BF16 values.
-            live_rows = (slot_mapping.flatten() >= 0).nonzero().flatten()
-            if live_rows.numel() == 0:
-                return
-            slot_mapping = slot_mapping.flatten().index_select(0, live_rows)
-            k_li = k_li.index_select(0, live_rows)
-            if k_li_scale is not None:
-                k_li_scale = k_li_scale.index_select(0, live_rows)
-            if cache_scatter_indices is not None:
-                cache_scatter_indices = cache_scatter_indices.index_select(0, live_rows)
+            # The simulated cache contains restored BF16 K, without scales.
+            # ACLNN scatter drops negative indices. Keep the padded token shape
+            # fixed for capture/replay instead of nonzero's device-to-host sync.
+            # Do not clamp padding to slot zero: it can overwrite a live token.
+            assert k_li_scale is None
+            if indexer_k_cache.is_contiguous():
+                destination = indexer_k_cache.view(-1, k_li.shape[-1])
+                indices = slot_mapping.view(-1, 1)
+                updates = k_li.reshape(-1, k_li.shape[-1])
+            else:
+                assert cache_scatter_indices is not None
+                destination = indexer_k_cache
+                # Metadata may represent -1 as (-1, block_size - 1). Make
+                # every coordinate invalid without flattening/copying the page.
+                indices = torch.where(slot_mapping.view(-1, 1) >= 0, cache_scatter_indices, -1)
+                updates = k_li.reshape(-1, *indexer_k_cache.shape[2:])
+            torch_npu.npu_scatter_nd_update_(destination, indices, updates)
+            return
         # float4_e2m1fn_x2 / float8_e8m0fnu are not supported by the scatter
         # kernel; view as uint8 (same 1-byte layout) for the cache write.
         if k_li.dtype == torch_npu.float4_e2m1fn_x2:

@@ -504,14 +504,12 @@ class QuantizationSimulationConfig:
         if not vc.model_config.enforce_eager:
             from vllm.config import CompilationMode, CUDAGraphMode
 
-            if self.indexer_hif4:
-                raise ValueError("Indexer HiF4 simulation currently requires --enforce-eager.")
             if (
                 vc.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
                 or vc.compilation_config.mode != CompilationMode.NONE
             ):
                 raise ValueError(
-                    "Layerwise HiF4 requires FULL_DECODE_ONLY with compilation mode NONE, or --enforce-eager."
+                    "HiF4 simulation requires FULL_DECODE_ONLY with compilation mode NONE, or --enforce-eager."
                 )
         if vc.lora_config is not None:
             raise ValueError("HiF4 simulation does not support LoRA.")

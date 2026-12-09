@@ -38,16 +38,17 @@ Indexer storage. Keeping `fp8`, `int8` or `mxfp4` for that argument raises an
 error instead of silently replacing a requested native cache format. The main
 `--kv-cache-dtype fp8` is unaffected.
 
-For weight-only simulation, the experimental decode graph configuration is:
+For weight and Indexer simulation, the experimental decode graph configuration is:
 
 ```bash
 --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
---additional-config '{"quantization_simulation_config":{"hif4_weights":true,"indexer_hif4":false}}'
+--attention_config.indexer_kv_dtype auto \
+--additional-config '{"quantization_simulation_config":{"hif4_weights":true,"indexer_hif4":true}}'
 ```
 
 Do not combine this with `--enforce-eager`. Prefill remains eager. Piecewise
-graphs, compiler modes other than `NONE`, and Indexer HiF4 simulation in graphs
-are rejected. This configuration is not a claim that every model/backend or
+graphs and compiler modes other than `NONE` are rejected. Either simulation
+option can also be used independently. This configuration is not a claim that every model/backend or
 capture size has passed end-to-end validation.
 
 ## Weight workspace lifetime
@@ -145,7 +146,7 @@ native 4-bit throughput. CPU checks do not establish the real NPU peak or speed.
   bypassed in Indexer simulation so every write/scoring call sees the simulated
   values. This intentionally changes performance.
 - The initial scope is the base Kimi K3.1 Indexer with 128-dimensional heads,
-  Ascend 950, BF16, eager mode, no context parallelism and no LoRA. Online weight
+  Ascend 950, BF16, eager or `NONE` + `FULL_DECODE_ONLY`, no context parallelism and no LoRA. Online weight
   reload/switching, expert offload and dynamic EPLB are outside the weight
   simulation scope.
 
@@ -195,6 +196,23 @@ an eager run of the same patched code and configuration. Both processes
 exited zero, with the framework's forced own-worker cleanup and semaphore
 warning at shutdown. This checks short text generation only: no speedup,
 full-logit equivalence, TP8, 93-layer or long-context acceptance is claimed.
+
+A joint weight + Indexer HiF4 check on the same four-layer checkpoint used
+TP1, `NONE` + `FULL_DECODE_ONLY`, capture sizes 1 and 2, maximum length 128,
+and a 128 MiB KV budget. Both simulation flags were confirmed in the worker;
+the Indexer used BF16 cache storage with native C8/C4 disabled. Five requests
+(40 generated tokens per mode, including batch 2 and a repeated request)
+completed real graph replay and matched eager token IDs. Torch peak allocated
+memory was 38.36 GiB. This is not a throughput or full-model accuracy result.
+
+`tests/e2e/quantization/indexer_hif4_graph_replay_probe.py` separately checks
+8,129 scale values against a CPU frexp oracle, changed Q/K inputs, padded and
+empty writes, slot reuse, and contiguous/page-strided cache storage. Twelve
+replays preserve exact Q/K values and cache history. Native Lightning Indexer
+also matches eager TopK=2,048 over histories of 4,096–4,098 tokens, including
+new high-scoring K entries that must appear in the selected set. These checks
+do not establish 93-layer TP8, long-context capacity, multimodal behavior or
+native A6 kernel equivalence.
 
 Targeted Ascend 950PR checks with torch-npu 2.10.0.post7 also exercise actual
 NPU Q rounding, K packing/unpacking, and referenced-page decoding. They compare

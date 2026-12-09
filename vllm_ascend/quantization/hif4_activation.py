@@ -28,8 +28,13 @@ def _e6m2_rounding_step(base: torch.Tensor) -> torch.Tensor:
     base values to [2**-48, 1.5 * 2**15], so the step stays normal. NaN bases
     remain NaN in the subsequent arithmetic, irrespective of their step.
     """
-    exponent_bits = (base.contiguous().view(torch.int32) >> _FLOAT32_MANTISSA_BITS) & _FLOAT32_EXPONENT_MASK
-    step_bits = (exponent_bits - HIF4_SCALE_MANTISSA_BITS) << _FLOAT32_MANTISSA_BITS
+    # Scalar shifts on NPU can disagree between eager and ACL Graph replay.
+    # Integer powers of two preserve the exact exponent bits in both paths.
+    exponent_bits = (
+        torch.div(base.contiguous().view(torch.int32), 1 << _FLOAT32_MANTISSA_BITS, rounding_mode="floor")
+        & _FLOAT32_EXPONENT_MASK
+    )
+    step_bits = (exponent_bits - HIF4_SCALE_MANTISSA_BITS) * (1 << _FLOAT32_MANTISSA_BITS)
     return step_bits.view(torch.float32)
 
 

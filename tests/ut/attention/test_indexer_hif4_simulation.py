@@ -40,6 +40,19 @@ def _cache(pages, page_size):
     return (torch.zeros(pages, page_size, 1, 128, dtype=torch.bfloat16),)
 
 
+def _scatter_reference(destination, indices, updates):
+    # ACLNN ignores negative/out-of-range coordinates; PyTorch indexing wraps
+    # negatives instead. Mirror the operator contract, not Python indexing.
+    for row, coordinates in enumerate(indices.tolist()):
+        if all(0 <= value < destination.shape[axis] for axis, value in enumerate(coordinates)):
+            destination[tuple(coordinates)] = updates[row]
+
+
+@pytest.fixture(autouse=True)
+def _mock_simulated_cache_scatter(monkeypatch):
+    monkeypatch.setattr(torch_npu, "npu_scatter_nd_update_", _scatter_reference, raising=False)
+
+
 def test_offload_bf16_selector_reuses_cache_and_page_table(monkeypatch):
     physical = torch.randn(4, 128, 1, 128, dtype=torch.bfloat16)
     indexer = _backend()
@@ -107,10 +120,6 @@ def test_shared_topk_still_writes_simulated_k(monkeypatch):
     cache = _cache(1, 4)
     backend.k_cache = SimpleNamespace(kv_cache=cache)
 
-    def scatter(destination, slots, updates):
-        destination[slots.flatten().long()] = updates
-
-    monkeypatch.setattr(indexer_module.DeviceOperator, "scatter_cache", scatter)
     metadata = SimpleNamespace(
         cos=x,
         sin=x,
@@ -178,9 +187,6 @@ def test_prefill_and_decode_reach_bf16_li_with_simulated_history(monkeypatch):
     backend.k_cache = SimpleNamespace(kv_cache=cache)
     captured = []
 
-    def scatter(destination, slots, updates):
-        destination[slots.flatten().long()] = updates
-
     def lightning_indexer(**kwargs):
         # CPU reference for one request, including the paged read and causal mask.
         captured.append(
@@ -201,7 +207,6 @@ def test_prefill_and_decode_reach_bf16_li_with_simulated_history(monkeypatch):
         )
         return scores.topk(kwargs["sparse_count"]).indices.int().unsqueeze(1), None
 
-    monkeypatch.setattr(indexer_module.DeviceOperator, "scatter_cache", staticmethod(scatter))
     monkeypatch.setattr(
         indexer_module.DeviceOperator,
         "indexer_select_post_process",
@@ -257,10 +262,6 @@ def test_strided_bf16_page_write_skips_padding(monkeypatch):
     data = backing[:, :256].view(3, 2, 1, 128)
     backend.k_cache = SimpleNamespace(kv_cache=(data,))
 
-    def scatter(destination, page_and_row, updates):
-        destination[page_and_row[:, 0], page_and_row[:, 1]] = updates
-
-    monkeypatch.setattr(indexer_module.DeviceOperator, "scatter_cache", staticmethod(scatter))
     keys = _values()
     backend.write_cache(fake_quant_hif4_activation(keys), None, torch.tensor([2, -1]), torch.tensor([[1, 0], [-1, 1]]))
     torch.testing.assert_close(data[1, :1], fake_quant_hif4_activation(keys[:1]))
@@ -277,13 +278,6 @@ def test_bf16_cache_slot_reuse_preserves_other_tokens(monkeypatch, strided):
         cache = _cache(3, 2)
     backend.k_cache = SimpleNamespace(kv_cache=cache)
 
-    def scatter(destination, slots, updates):
-        if strided:
-            destination[slots[:, 0], slots[:, 1]] = updates
-        else:
-            destination[slots.flatten().long()] = updates
-
-    monkeypatch.setattr(indexer_module.DeviceOperator, "scatter_cache", staticmethod(scatter))
     generator = torch.Generator().manual_seed(61)
     keys = torch.randn(2, 1, 128, generator=generator).bfloat16()
     for step, amplitude in enumerate((1, 64, 0.03125)):
@@ -307,15 +301,35 @@ def test_bf16_cache_slot_reuse_preserves_other_tokens(monkeypatch, strided):
         )
 
 
-def test_all_padding_slots_do_not_call_scatter(monkeypatch):
+def test_all_padding_slots_preserve_cache_without_dynamic_filtering(monkeypatch):
     backend = _backend()
     cache = _cache(2, 2)
     backend.k_cache = SimpleNamespace(kv_cache=cache)
-    forbidden = Mock(side_effect=AssertionError("Padding must never write the cache"))
-    monkeypatch.setattr(indexer_module.DeviceOperator, "scatter_cache", forbidden)
-    backend.write_cache(fake_quant_hif4_activation(_values()), None, torch.tensor([-1, -1]))
-    forbidden.assert_not_called()
+    restored = fake_quant_hif4_activation(_values())
+    forbidden = Mock(side_effect=AssertionError("Cache writes must keep a static shape"))
+    monkeypatch.setattr(torch.Tensor, "nonzero", forbidden)
+    scatter = Mock(side_effect=_scatter_reference)
+    monkeypatch.setattr(torch_npu, "npu_scatter_nd_update_", scatter)
+    backend.write_cache(restored, None, torch.tensor([-1, -1]))
+    scatter.assert_called_once()
+    assert scatter.call_args.args[1].shape == (2, 1)
     assert all(torch.count_nonzero(plane) == 0 for plane in cache)
+
+
+def test_strided_padding_coordinates_cannot_alias_live_slot_zero(monkeypatch):
+    backend = _backend()
+    backing = torch.full((3, 272), 17, dtype=torch.bfloat16)
+    cache = backing[:, :256].view(3, 2, 1, 128)
+    backend.k_cache = SimpleNamespace(kv_cache=(cache,))
+    restored = fake_quant_hif4_activation(_values())
+    # Even stale coordinates for a padding row must be masked by slot_mapping.
+    scatter = Mock(side_effect=_scatter_reference)
+    monkeypatch.setattr(torch_npu, "npu_scatter_nd_update_", scatter)
+    backend.write_cache(restored, None, torch.tensor([0, -1]), torch.tensor([[0, 0], [0, 0]]))
+    assert scatter.call_args.args[1].tolist() == [[0, 0], [-1, -1]]
+    torch.testing.assert_close(cache[0, :1], restored[:1], rtol=0, atol=0)
+    assert torch.all(backing[:, 256:] == 17)
+    assert torch.all(cache[1:] == 17) and torch.all(cache[0, 1] == 17)
 
 
 def test_dense_hadamard_precedes_quantization_and_history_is_not_requantized(monkeypatch):

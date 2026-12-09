@@ -54,25 +54,22 @@ def test_simulation_rejects_conflicting_native_indexer_cache(monkeypatch, dtype)
         QuantizationSimulationConfig(indexer_hif4=True).validate_runtime(runtime)
 
 
-def test_simulation_rejects_graph_and_context_parallelism(monkeypatch):
+def test_simulation_rejects_context_parallelism(monkeypatch):
     monkeypatch.setattr(ascend_config, "is_950", lambda: True)
     runtime = _runtime()
-    runtime.model_config.enforce_eager = False
-    with pytest.raises(ValueError, match="enforce-eager"):
-        QuantizationSimulationConfig(indexer_hif4=True).validate_runtime(runtime)
-    runtime.model_config.enforce_eager = True
     runtime.parallel_config.decode_context_parallel_size = 2
     with pytest.raises(ValueError, match="context parallelism"):
         QuantizationSimulationConfig(indexer_hif4=True).validate_runtime(runtime)
 
 
 @pytest.mark.parametrize("graph_mode", list(CUDAGraphMode))
-def test_weight_graph_requires_full_decode_without_compile(monkeypatch, graph_mode):
+@pytest.mark.parametrize("weights,indexer", [(True, False), (False, True), (True, True)])
+def test_simulation_graph_requires_full_decode_without_compile(monkeypatch, graph_mode, weights, indexer):
     monkeypatch.setattr(ascend_config, "is_950", lambda: True)
     runtime = _runtime()
     runtime.model_config.enforce_eager = False
     runtime.compilation_config = SimpleNamespace(mode=CompilationMode.NONE, cudagraph_mode=graph_mode)
-    config = QuantizationSimulationConfig(hif4_weights=True)
+    config = QuantizationSimulationConfig(hif4_weights=weights, indexer_hif4=indexer)
     if graph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
         config.validate_runtime(runtime)
         runtime.compilation_config.mode = CompilationMode.VLLM_COMPILE
