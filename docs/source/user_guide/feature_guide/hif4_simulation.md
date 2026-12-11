@@ -112,6 +112,41 @@ fit on devices whose total memory cannot hold even the packed resident weights.
 Every forward decodes weights again; lower resident memory does not imply
 native 4-bit throughput. CPU checks do not establish the real NPU peak or speed.
 
+## Measured shift update (2026-12-11)
+
+An Ascend 950DT single-device comparison used CANN 9.3.0.P257, Torch
+2.10.0+cpu and torch-npu 2.10.0.post7. The baseline was the powers-of-two
+integer division/multiplication implementation at `361eea4`; the device-shift
+implementation is `e3cf46d`. Only the two codec modules differed between the
+model runs; both were loaded from fixed, hash-checked snapshots. No installed
+framework or checkpoint was replaced.
+
+The model had four text layers and 256 routed experts, with HiF4 weight
+simulation and Indexer A4C4 enabled. Both runs used TP1, BF16, compilation
+`NONE`, `FULL_DECODE_ONLY`, capture sizes 1/2, prefix caching disabled,
+`max_model_len=128`, `max_num_batched_tokens=128`, `max_num_seqs=2`, a 128 MiB
+KV budget, seed 0 and greedy sampling. Each request generated eight tokens.
+Each batch size was warmed up, then measured three times. Loading, compilation,
+capture and warmup were excluded. These are median offline `LLM.generate`
+wall times including prefill and result return, not pure decode or HTTP rates.
+
+| Batch | Integer baseline (s) | Device shifts (s) | Baseline output tok/s | Shift output tok/s | Throughput change |
+| ----- | -------------------- | ----------------- | --------------------- | ------------------ | ----------------- |
+| 1 | 26.50956 | 24.40510 | 0.30178 | 0.32780 | +8.62% |
+| 2 | 29.83697 | 27.49268 | 0.53625 | 0.58197 | +8.53% |
+
+Each version produced 72 timed output tokens across nine requests, with
+identical token IDs. The baseline ran before the shift version; other devices
+on the host were busy. This does not eliminate all shared-host or order effects
+or establish model accuracy, long-context or full-model performance.
+
+In paired, alternating microbenchmarks, Graph decoding of a `[2048, 8192]`
+weight matrix decreased from 2.11737 to 1.96567 ms per call (7.16% lower latency),
+and scale unpacking of `[2048, 128]` decreased from 0.15473 to 0.10654 ms.
+Indexer QDQ was approximately unchanged. Small-input eager scale unpacking
+was about 6% slower. All compared microbenchmark outputs were bitwise equal;
+using shifts is not a claim that every shape or execution mode is faster.
+
 ## Numerical and execution boundaries
 
 - Weight decoding reuses the K3 private loader at
