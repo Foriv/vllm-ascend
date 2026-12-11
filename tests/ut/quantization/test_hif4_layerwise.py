@@ -209,7 +209,7 @@ def test_workspace_bounds_lock_and_exception_release():
 
 
 def test_stream_event_orders_reuse_without_host_synchronization(monkeypatch):
-    calls = []
+    calls: list[tuple[object, ...]] = []
 
     class Event:
         def record(self, stream):

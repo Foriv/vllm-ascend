@@ -12,7 +12,7 @@ from vllm_ascend.quantization.hif4_workspace import HiF4Workspace
 
 @pytest.fixture
 def graph_runtime(monkeypatch):
-    calls = []
+    calls: list[tuple[object, ...]] = []
 
     class Stream:
         def wait_event(self, event):

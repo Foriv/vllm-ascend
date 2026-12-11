@@ -56,7 +56,8 @@ def main():
                 assert actual.dtype == wanted.dtype
                 assert torch.equal(actual.cpu(), wanted)
 
-        graphs, outputs = [], []
+        graphs: list[torch.npu.NPUGraph] = []
+        outputs: list[tuple[torch.Tensor, ...]] = []
         for x in inputs:
             compare(run(x), x.cpu())
             graph = torch.npu.NPUGraph()
