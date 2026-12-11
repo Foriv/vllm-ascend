@@ -13,6 +13,7 @@ This example is not claimed to match a native A6 kernel bit for bit.
 import torch
 import torch.nn.functional as F
 
+from .hif4_bitwise import hif4_shift_amount
 from .hif4_format import HIF4_BLOCK_SIZE, HIF4_SCALE_MANTISSA_BITS
 
 _FLOAT32_MANTISSA_BITS = 23
@@ -28,13 +29,10 @@ def _e6m2_rounding_step(base: torch.Tensor) -> torch.Tensor:
     base values to [2**-48, 1.5 * 2**15], so the step stays normal. NaN bases
     remain NaN in the subsequent arithmetic, irrespective of their step.
     """
-    # Scalar shifts on NPU can disagree between eager and ACL Graph replay.
-    # Integer powers of two preserve the exact exponent bits in both paths.
-    exponent_bits = (
-        torch.div(base.contiguous().view(torch.int32), 1 << _FLOAT32_MANTISSA_BITS, rounding_mode="floor")
-        & _FLOAT32_EXPONENT_MASK
-    )
-    step_bits = (exponent_bits - HIF4_SCALE_MANTISSA_BITS) * (1 << _FLOAT32_MANTISSA_BITS)
+    bits = base.contiguous().view(torch.int32)
+    shift = hif4_shift_amount(bits, _FLOAT32_MANTISSA_BITS)
+    exponent_bits = (bits >> shift) & _FLOAT32_EXPONENT_MASK
+    step_bits = (exponent_bits - HIF4_SCALE_MANTISSA_BITS) << shift
     return step_bits.view(torch.float32)
 
 

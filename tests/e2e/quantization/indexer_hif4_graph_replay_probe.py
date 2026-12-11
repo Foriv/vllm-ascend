@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import torch
 import torch_npu  # noqa: F401
+from vllm.v1.worker.workspace import init_workspace_manager
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.device.device_op import DeviceOperator
@@ -167,5 +168,6 @@ def check_topk_history():
 
 if __name__ == "__main__":
     torch.npu.set_device(0)
+    init_workspace_manager(torch.device("npu:0"))
     print(json.dumps({"scale_values": check_steps(), "cache": [check_cache(False), check_cache(True)]}), flush=True)
     print(json.dumps({"topk_history": check_topk_history()}), flush=True)

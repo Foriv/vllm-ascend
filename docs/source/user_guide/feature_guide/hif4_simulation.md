@@ -89,10 +89,21 @@ the entire capture/replay. Replay does not execute Python layer leases, so it
 records a fresh completion event outside the graph. Captured layers reuse the
 already-warmed buffers on one stream without per-layer captured events. A
 failed capture/replay poisons those workspaces and requires restarting the worker.
-The decoder uses exact integer division/multiplication by powers of two in
-place of scalar tensor shifts: scalar shifts replayed incorrectly on the
-tested NPU stack. This changes neither packed formats nor decoded values and
-does not add host transfers or activation quantization.
+The decoder and Indexer use Tensor/Tensor bit shifts with immutable NPU shift
+operands. The worker workspace manager owns bounded int32/int64 tables for
+amounts 0-24, separately for each device and execution lane. Warmup creates
+them before capture or manager lock; initialization waits only for the creation
+stream. Keep that manager alive until its graphs and pending replays finish.
+Do not modify or replace the operands while those graphs can replay.
+
+On the tested torch-npu stack, the Python-scalar shift overload creates a
+temporary pinned-host source for an H2D copy. Captured copies can replay from
+recycled host storage. Preinitialized device operands avoid that path; keeping
+only a Python integer does not retain the internal host allocation. Cold
+creation during capture is rejected. Standalone NPU codec probes initialize
+the workspace manager explicitly; CPU callers still use ordinary scalar
+shifts. Packed formats, rounding, BF16 computation and activation coverage
+are unchanged. This is a local caller fix, not a replacement of torch-npu.
 
 Memory includes all packed weights/scales, other resident weights, the largest
 local routed buffers plus the largest Linear buffer, decoder temporaries and

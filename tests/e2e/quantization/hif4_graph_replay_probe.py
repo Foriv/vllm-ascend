@@ -13,6 +13,7 @@ from contextlib import ExitStack, contextmanager
 import torch
 import torch.nn.functional as F
 import torch_npu  # noqa: F401
+from vllm.v1.worker.workspace import init_workspace_manager
 
 import vllm_ascend.quantization.hif4_format as hif4_format
 from vllm_ascend.quantization.hif4_format import (
@@ -71,6 +72,7 @@ def main():
     hif4_format.HIF4_DECODE_TILE_ELEMENTS = args.tile_elements
     torch.npu.set_device(0)
     device = torch.device("npu:0")
+    init_workspace_manager(device)
     generator = torch.Generator().manual_seed(42)
     check_scale_bits(device, generator)
     packed = [

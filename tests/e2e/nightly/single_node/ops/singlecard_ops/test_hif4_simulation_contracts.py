@@ -7,6 +7,7 @@ import pytest
 import torch
 import torch_npu
 from torch.utils._python_dispatch import TorchDispatchMode
+from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
 from vllm_ascend.quantization.hif4_activation import (
     fake_quant_hif4_activation,
@@ -56,8 +57,10 @@ def require_950():
     if "950" not in torch.npu.get_device_name(0):
         pytest.skip("HiF4 simulation currently targets Ascend 950")
     torch.npu.set_device(0)
+    init_workspace_manager(torch.device("npu:0"))
     yield
     torch.npu.synchronize()
+    reset_workspace_manager()
 
 
 def _hadamard():
