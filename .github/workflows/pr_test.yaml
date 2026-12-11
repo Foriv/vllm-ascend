@@ -141,7 +141,7 @@ jobs:
 
           VALID_PREFIXES='\[(BugFix|Performance|Test|CI|Feature|Doc|Misc|Community|Refactor|Revert)\]'
 
-          if ! echo "$PR_TITLE" | grep -iqE "$VALID_PREFIXES"; then
+          if ! echo "$PR_TITLE" | grep -iE "$VALID_PREFIXES" >/dev/null; then
             echo "::error::PR title must contain one of the following prefixes: [BugFix], [Performance], [Test], [CI], [Feature], [Doc], [Misc], [Community], [Refactor], [Revert]"
             echo "::error::Example: '[Feature] Add new optimization pass' or 'Add new feature [Feature]'"
             exit 1

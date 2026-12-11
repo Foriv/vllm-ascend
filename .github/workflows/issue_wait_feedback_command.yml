@@ -18,7 +18,7 @@ jobs:
           ACTOR='${{ github.event.client_payload.github.payload.comment.user.login }}'
           ALLOWED_USERS="bowgneo lilinsiman SOMEONEUNSEEN ZT-AIA Dawn952 earthmanylf LoganJane Tflowers-0129 evakang777 wangzhishenghw"
 
-          if echo "$ALLOWED_USERS" | grep -qw "$ACTOR"; then
+          if echo "$ALLOWED_USERS" | grep -w "$ACTOR" >/dev/null; then
             echo "authorized=true" >> "$GITHUB_OUTPUT"
           else
             echo "::error::User $ACTOR is not authorized to trigger /wait-feedback."
