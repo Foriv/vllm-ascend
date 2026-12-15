@@ -378,15 +378,26 @@ def test_event_failure_prevents_unsafe_reuse(monkeypatch, failure):
         pass
 
 
-def test_actual_bf16_delegate_reads_transient_nd_weights(runtime, monkeypatch):
+@pytest.mark.parametrize("active_only", [False, True])
+def test_actual_bf16_delegate_reads_transient_nd_weights(runtime, monkeypatch, active_only):
     from vllm_ascend.ops.fused_moe import routed_experts
+    from vllm_ascend.quantization import hif4_active
 
     # Exercise the production delegate's apply -> payload -> GMM hooks. Only
     # device communication/GMM are replaced by CPU implementations here.
-    delegate = object.__new__(routed_experts.AscendUnquantizedFusedMoEMethod)
-    delegate.moe = SimpleNamespace(has_bias=False)
-    delegate._lora_routing = None
     layer = _moe(43)
+    if active_only:
+        config = SimpleNamespace(hif4_weights=True, hif4_active_experts=True)
+        monkeypatch.setattr(
+            schemes, "get_ascend_config", lambda: SimpleNamespace(quantization_simulation_config=config)
+        )
+        monkeypatch.setattr(hif4_active, "get_hif4_workspace", schemes.get_hif4_workspace)
+        delegate = object.__new__(hif4_active.ActiveHiF4MoEMethod)
+        delegate.decoder = hif4_active._HiF4TileDecoder(torch.device("cpu"), 2)
+    else:
+        delegate = object.__new__(routed_experts.AscendUnquantizedFusedMoEMethod)
+    delegate.moe = layer.moe_config = SimpleNamespace(has_bias=False, ep_size=1)
+    delegate._lora_routing = None
     layer.ascend_expert_map = None
     layer.global_redundant_expert_num = 0
     layer.ascend_mc2_mask = None
@@ -395,6 +406,7 @@ def test_actual_bf16_delegate_reads_transient_nd_weights(runtime, monkeypatch):
     scheme = schemes.AscendW4A4HiF4PseudoQuantFusedMoEMethod()
     scheme._bf16_method = delegate
     scheme.process_weights_after_loading(layer)
+    assert scheme._active_only is active_only
     x = (torch.randn(2, 64, generator=torch.Generator().manual_seed(47)) / 32).bfloat16()
     ids, weights = torch.tensor([[0], [1]]), torch.ones(2, 1)
 

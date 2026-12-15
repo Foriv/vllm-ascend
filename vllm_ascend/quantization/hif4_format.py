@@ -41,6 +41,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 
 from .hif4_bitwise import hif4_shift_amount
@@ -178,6 +180,9 @@ def dequantize_hif4_weight_stack(
     dtype: torch.dtype = torch.bfloat16,
     device: torch.device | str | None = None,
     out: torch.Tensor | None = None,
+    *,
+    decode_tile: Callable[..., torch.Tensor] | None = None,
+    tile_elements: int | None = None,
 ) -> torch.Tensor:
     """逐专家还原 MoE 的 fused 权重栈 ``[E, out, in // 2] -> [E, out, in]``。
 
@@ -217,7 +222,15 @@ def dequantize_hif4_weight_stack(
         raise ValueError("HiF4 MoE reduction dimension/scale groups do not match")
     # Batch small experts; split a large expert into row tiles. Never flatten
     # a whole noncontiguous stack (which could allocate a full-sized copy).
-    rows_per_tile = max(1, HIF4_DECODE_TILE_ELEMENTS // in_features)
+    # Private decoders can budget their own temporaries. Default callers
+    # (including Ascend 950 graph capture) keep the original tile shapes.
+    if tile_elements is None:
+        tile_elements = HIF4_DECODE_TILE_ELEMENTS
+    elif tile_elements <= 0:
+        raise ValueError("HiF4 tile_elements must be positive")
+    rows_per_tile = max(1, tile_elements // in_features)
+    if decode_tile is None:
+        decode_tile = dequantize_hif4_weight
     experts_per_tile = max(1, rows_per_tile // max(1, out_features))
     for expert in range(0, num_experts, experts_per_tile):
         stop_expert = min(expert + experts_per_tile, num_experts)
@@ -225,7 +238,7 @@ def dequantize_hif4_weight_stack(
             stop_row = min(row + rows_per_tile, out_features)
             weight_tile = packed_weight[expert:stop_expert, row:stop_row].to(target_device)
             scale_tile = packed_scale[expert:stop_expert, row:stop_row].to(target_device)
-            decoded = dequantize_hif4_weight(
+            decoded = decode_tile(
                 weight_tile.reshape(-1, packed_in),
                 scale_tile.reshape(-1, packed_scale.shape[2]),
                 block_size=block_size,

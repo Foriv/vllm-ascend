@@ -496,10 +496,11 @@ class QuantizationSimulationConfig:
     hif4_weights: bool = False
     indexer_hif4: bool = False
     hif4_resident_shared: bool = False
+    hif4_active_experts: bool = False
 
     def validate_runtime(self, vc: VllmConfig) -> None:
-        if self.hif4_resident_shared and not self.hif4_weights:
-            raise ValueError("hif4_resident_shared requires hif4_weights=true.")
+        if (self.hif4_active_experts or self.hif4_resident_shared) and not self.hif4_weights:
+            raise ValueError("HiF4 expert optimizations require hif4_weights=true.")
         if not (self.hif4_weights or self.indexer_hif4):
             return
         if not is_950() or str(vc.model_config.dtype) != "torch.bfloat16":

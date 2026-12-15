@@ -47,13 +47,16 @@ def test_capture_leases_do_not_capture_events_and_replay_updates_fence(graph_run
     pool, state, calls, Stream = graph_runtime
     outer = state.stream
     capture = Stream()
+    assert not pool.in_graph_execution
     with pool.graph_execution():
+        assert pool.in_graph_execution
         state.stream, state.capturing = capture, True
         for _ in range(2):
             with pool.lease(((8,),), locked=True) as (buffer,):
                 buffer.fill_(2)
         assert not calls
         state.stream, state.capturing = outer, False
+    assert not pool.in_graph_execution
     first = pool._last_use
     assert calls[0] == ("wait_stream", outer, capture)
     # Replay runs no Python layer leases, but still fences scratch reuse.
@@ -94,6 +97,7 @@ def test_graph_failure_poisoned_and_lock_released(graph_runtime):
         raise ValueError("capture failed")
     with pytest.raises(RuntimeError, match="synchronization previously failed"), pool.lease(((8,),), locked=True):
         pass
+    assert not pool.in_graph_execution
     assert not pool._lock.locked()
 
 

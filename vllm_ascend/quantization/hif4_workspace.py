@@ -27,6 +27,11 @@ class HiF4Workspace:
         self._graph_lease_active = False
         self._graph_compute_stream = None
 
+    @property
+    def in_graph_execution(self) -> bool:
+        """Cover the outer guard's warmup as well as the captured calls."""
+        return self._graph_owner is not None
+
     def _wait_for_previous(self, stream) -> None:
         if self._last_use is not None:
             stream.wait_event(self._last_use)

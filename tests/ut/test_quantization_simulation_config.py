@@ -165,7 +165,7 @@ def test_weight_simulation_rejects_fused_or_nz_weight_ownership(feature):
         ascend_config.AscendConfig.validate_hif4_layerwise(config)
 
 
-@pytest.mark.parametrize("option", ["hif4_resident_shared"])
+@pytest.mark.parametrize("option", ["hif4_resident_shared", "hif4_active_experts"])
 def test_hif4_optimization_requires_simulated_weights(monkeypatch, option):
     monkeypatch.setattr(ascend_config, "is_950", lambda: True)
     assert getattr(QuantizationSimulationConfig(hif4_weights=True), option) is False

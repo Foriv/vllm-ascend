@@ -135,6 +135,7 @@ class AscendW4A4HiF4PseudoQuantFusedMoEMethod(AscendMoEScheme):
         _require_weight_simulation()
         self.group_size = HIF4_BLOCK_SIZE
         self._bf16_method: Any = None
+        self._active_only = False
 
     @staticmethod
     def _buffer_shapes(layer) -> tuple[tuple[int, ...], ...]:
@@ -173,7 +174,14 @@ class AscendW4A4HiF4PseudoQuantFusedMoEMethod(AscendMoEScheme):
             # Delay import until all schemes have registered (import cycle).
             from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 
-            self._bf16_method = AscendUnquantizedFusedMoEMethod(layer.moe_config)
+            if self._active_only:
+                from vllm_ascend.quantization.hif4_active import ActiveHiF4MoEMethod
+
+                self._bf16_method = ActiveHiF4MoEMethod(
+                    layer.moe_config, layer.w13_weight.device, layer.w13_weight.shape[0]
+                )
+            else:
+                self._bf16_method = AscendUnquantizedFusedMoEMethod(layer.moe_config)
         return self._bf16_method
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -181,8 +189,26 @@ class AscendW4A4HiF4PseudoQuantFusedMoEMethod(AscendMoEScheme):
             _validate_packed(getattr(layer, name), getattr(layer, f"{name}_scale"))
         if layer.w13_weight.device != layer.w2_weight.device:
             raise ValueError("HiF4 MoE matrices must reside on the same device")
-        workspace, locked = get_hif4_workspace(layer.w13_weight.device, "moe")
-        workspace.reserve(self._buffer_shapes(layer), locked=locked)
+        # Compact count groups require local, bias-free expert routing.
+        # Keep the original stack delegate for all other layouts.
+        config = get_ascend_config().quantization_simulation_config
+        moe = getattr(layer, "moe_config", None)
+        self._active_only = (
+            getattr(config, "hif4_active_experts", False) is True
+            and moe is not None
+            and not moe.has_bias
+            and getattr(moe, "ep_size", 1) == 1
+        )
+        shapes = self._buffer_shapes(layer)
+        if self._active_only:
+            # The two GMM stages run sequentially. Reserve the larger stack
+            # once and lease only the populated prefix at each stage.
+            workspace, locked = get_hif4_workspace(layer.w13_weight.device, "moe_active")
+            for shape in shapes:
+                workspace.reserve((shape,), locked=locked)
+        else:
+            workspace, locked = get_hif4_workspace(layer.w13_weight.device, "moe")
+            workspace.reserve(shapes, locked=locked)
         # The current Ascend delegate prepares ND by transposing each stack;
         # decoding directly into [E,in,out] supplies that layout without a copy.
         # Fused/NZ execution is rejected by the runtime config validator.
@@ -197,6 +223,17 @@ class AscendW4A4HiF4PseudoQuantFusedMoEMethod(AscendMoEScheme):
         shared_experts: Any | None,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
+        if self._active_only:
+            # Dispatch on the original IDs. The GMM hooks receive the row
+            # counts in dispatch order. Graph capture uses fixed-capacity groups.
+            return self._bf16_experts(layer).apply(
+                layer=layer,
+                x=x,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                shared_experts=shared_experts,
+                shared_experts_input=shared_experts_input,
+            )
         workspace, locked = get_hif4_workspace(layer.w13_weight.device, "moe")
         with workspace.lease(self._buffer_shapes(layer), locked=locked) as buffers, torch.no_grad():
             for name, buffer in zip(("w13_weight", "w2_weight"), buffers):

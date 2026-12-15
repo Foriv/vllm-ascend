@@ -6,7 +6,7 @@ memory or performance behavior. It is disabled by default.
 
 ## Scope
 
-| Component | Implementation |
+| Component | Default simulation implementation |
 | --------- | -------------- |
 | Routed experts | Retain packed ModelSlim weights/scales; decode the executing layer into reusable BF16 ND workspace and delegate execution to main's unquantized MoE implementation. |
 | Shared experts | Retain packed weights/scales; decode each executing Linear into reusable BF16 workspace. |
@@ -51,10 +51,53 @@ graphs and compiler modes other than `NONE` are rejected. Either simulation
 option can also be used independently. This configuration is not a claim that every model/backend or
 capture size has passed end-to-end validation.
 
-## Weight workspace lifetime
+## Optional expert optimizations
 
-Layerwise decoding is the default behavior of `hif4_weights=true`; there is no
-separate mode switch. Loading validates the packed parameters and registers
+With `hif4_weights=true`, the following two options can be enabled
+independently. Both default to `false`. The Indexer setting is independent.
+
+```json
+{
+  "quantization_simulation_config": {
+    "hif4_weights": true,
+    "hif4_active_experts": true,
+    "hif4_resident_shared": true,
+    "indexer_hif4": true
+  }
+}
+```
+
+- `hif4_resident_shared` decodes Kimi `block_sparse_moe.shared_experts`
+  gate/up and down projections once at load time. Resident BF16 parameters
+  replace packed weights and scales for these projections. This trades
+  additional resident memory for fewer repeated decodes.
+- `hif4_active_experts` keeps routed weights packed and uses the original
+  routing and dispatch. In eager mode it decodes only local experts with
+  nonzero row counts, in expert order. Dynamic selection may synchronize
+  the device. Expert parallelism and layers with bias use the original
+  full-stack path.
+
+The active decoder looks up two BF16 values per packed byte. It gathers
+at most 16 selected experts at a time and tiles decoding at 25,165,824
+output elements (at least one row). Gate/up and down reuse one BF16 buffer
+in sequence. Its capacity covers the larger full local projection so a
+later batch can use every expert. Decoded routed weights are temporary.
+
+Decode graphs use a fixed number of slots, `min(dispatched rows, local
+experts)`. Every replay selects experts from the current counts. Zero-count
+slots still decode weights but consume no rows. For example, two tokens with
+16 routes each and eight overlapping experts use 24 experts in eager mode
+and 32 slots in a graph with 256 local experts. At 256 or more dispatched
+rows the graph decodes the full stack.
+
+The optional paths have CPU coverage only. Ascend 950 graph replay, memory
+usage and performance with these options remain unverified. The historical
+measurements below refer to the default paths.
+
+## Default weight workspace lifetime
+
+With both expert optimizations disabled, `hif4_weights=true` uses layerwise
+decoding. Loading validates the packed parameters and registers
 maximum local layer sizes without expanding all layers to BF16. The worker's
 workspace manager owns one routed-expert workspace (w13/w2) and a separate
 Linear workspace, shared across layers and forward calls. The separate Linear
