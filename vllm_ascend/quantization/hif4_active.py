@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""A3 eager HiF4 decoding after dispatch, in the original expert order."""
+
+import torch
+import torch_npu
+
+from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
+from vllm_ascend.quantization.hif4_bitwise import hif4_shift_amount
+from vllm_ascend.quantization.hif4_format import (
+    HIF4_BLOCK_SIZE,
+    HIF4_MANTISSA_PER_BYTE,
+    HIF4_MANTISSA_STEP,
+    _e6m2_to_float,
+    dequantize_hif4_weight_stack,
+)
+from vllm_ascend.quantization.hif4_workspace import get_hif4_workspace
+
+# Bound *packed* gather scratch independently of the decoder's row tiling.
+_GATHER_EXPERTS = 16
+
+
+class _A3TileDecoder:
+    """Two immutable byte tables per layer, constructed once during loading."""
+
+    def __init__(self, device: torch.device) -> None:
+        byte = torch.arange(256, dtype=torch.int32, device="cpu")
+        self.l1 = _e6m2_to_float(byte).to(device)
+        bits = torch.arange(8, dtype=torch.int32, device="cpu")
+        self.factors = (1 + ((byte[:, None] >> bits) & 1).float()).to(device)
+
+    def __call__(
+        self, weight: torch.Tensor, scale: torch.Tensor, *, block_size: int, dtype: torch.dtype
+    ) -> torch.Tensor:
+        if block_size != HIF4_BLOCK_SIZE or weight.dtype != torch.uint8 or scale.dtype != torch.float32:
+            raise ValueError("A3 HiF4 expects packed bytes and FP32 metadata for 64-value blocks")
+        packed = weight.to(torch.int32)
+        codes = torch.stack((packed & 15, packed >> hif4_shift_amount(packed, 4)), dim=-1).reshape(-1, 16, 4)
+        magnitude = (codes & 7).float() * HIF4_MANTISSA_STEP
+        signed = torch.where((codes & 8) != 0, -magnitude, magnitude)
+
+        # Ascend's little-endian bytes are L1, L2, L3-low, L3-high.
+        # Each L2 flag covers two L3 groups; each L3 group covers four values.
+        # The factors are exactly 1 or 2, including for NaN bit containers.
+        raw = scale.contiguous().view(torch.uint8).reshape(-1, 4).to(torch.int32)
+        l1 = self.l1.index_select(0, raw[:, 0].contiguous())
+        l2 = self.factors.index_select(0, raw[:, 1].contiguous())
+        l3 = self.factors.index_select(0, raw[:, 2:].flatten())
+        factors = l1.reshape(-1, 1, 1) * l2.reshape(-1, 8, 1) * l3.reshape(-1, 8, 2)
+        return (signed * factors.reshape(-1, 16, 1)).reshape(weight.shape[0], -1).to(dtype)
+
+
+def _active_groups(groups: torch.Tensor, group_type: int, experts: int) -> tuple[torch.Tensor, torch.Tensor]:
+    if groups.ndim != 1 or groups.numel() != experts:
+        raise ValueError("HiF4 requires one routing group per local expert")
+    if group_type == 1:
+        counts = groups
+    elif group_type == 0:
+        counts = torch.cat((groups[:1], groups[1:] - groups[:-1]))
+    else:
+        raise ValueError(f"Unsupported HiF4 group_list_type {group_type}")
+    # Eager only: dynamic nonzero can synchronize. Preserve dispatcher order
+    # so input rows, router weights and combine metadata need no permutation.
+    ids = torch.nonzero(counts > 0, as_tuple=False).flatten()
+    return ids, counts.index_select(0, ids)
+
+
+def _decode_active(
+    packed: torch.Tensor, scales: torch.Tensor, ids: torch.Tensor, out: torch.Tensor, decoder: _A3TileDecoder
+) -> None:
+    if ids.numel() == packed.shape[0]:
+        dequantize_hif4_weight_stack(packed, scales, out=out, decode_tile=decoder)
+        return
+    # View metadata as integers before gathering. Valid bit containers can
+    # look like NaNs, and their payload must survive expert selection.
+    bits = scales.view(torch.int32)
+    for start in range(0, ids.numel(), _GATHER_EXPERTS):
+        selected = ids[start : start + _GATHER_EXPERTS]
+        dequantize_hif4_weight_stack(
+            packed.index_select(0, selected),
+            bits.index_select(0, selected).view(torch.float32),
+            out=out[start : start + selected.numel()],
+            decode_tile=decoder,
+        )
+
+
+def _active_gmm(inputs: MoEMlpComputeInput, x: torch.Tensor, name: str, decoder: _A3TileDecoder) -> torch.Tensor:
+    layer = inputs.layer
+    assert layer is not None
+    packed = getattr(layer, name)
+    scales = getattr(layer, f"{name}_scale")
+    if inputs.need_trans or x.shape[-1] != packed.shape[2] * HIF4_MANTISSA_PER_BYTE:
+        raise ValueError("HiF4 requires dispatched rows and ND [experts, in, out] weights")
+    if x.shape[0] == 0:
+        return x.new_empty((0, packed.shape[1]))
+    ids, counts = _active_groups(inputs.group_list, inputs.group_list_type, packed.shape[0])
+    if not ids.numel():
+        raise ValueError("Non-empty routed rows require at least one active expert")
+    shape = (ids.numel(), x.shape[-1], packed.shape[1])
+    workspace, locked = get_hif4_workspace(packed.device, "moe_active")
+    with workspace.lease((shape,), locked=locked) as (weight,), torch.no_grad():
+        _decode_active(packed, scales, ids, weight, decoder)
+        return torch_npu.npu_grouped_matmul(
+            x=[x], weight=[weight], split_item=2, group_list_type=1, group_type=0, group_list=counts
+        )[0]
+
+
+class ActiveHiF4MoEMethod(AscendUnquantizedFusedMoEMethod):
+    """Use the BF16 delegate's dispatch, activation, routing weights and combine."""
+
+    def __init__(self, moe, device: torch.device) -> None:
+        super().__init__(moe)
+        self.decoder = _A3TileDecoder(device)
+
+    def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
+        return _active_gmm(mlp_compute_input, mlp_compute_input.hidden_states, "w13_weight", self.decoder)
+
+    def apply_gmm2(
+        self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor, act_out_scale
+    ) -> torch.Tensor:
+        return _active_gmm(mlp_compute_input, hidden_states, "w2_weight", self.decoder)

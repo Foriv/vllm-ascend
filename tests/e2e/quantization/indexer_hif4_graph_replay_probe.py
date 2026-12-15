@@ -18,7 +18,7 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.quantization.hif4_activation import _e6m2_rounding_step, fake_quant_hif4_activation
 
 
-def check_steps():
+def check_steps(*, capture=True):
     bits = torch.arange(1 << 16, dtype=torch.int32).to(torch.int16)
     base = bits.view(torch.bfloat16).float().abs().clamp(2.0**-48, 1.5 * 2.0**15)
     base = torch.unique(base[~base.isnan()])
@@ -26,6 +26,8 @@ def check_steps():
     expected = torch.exp2(exponent.float() - 3)
     device_base = base.npu()
     torch.testing.assert_close(_e6m2_rounding_step(device_base).cpu(), expected, rtol=0, atol=0)
+    if not capture:
+        return base.numel()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         result = _e6m2_rounding_step(device_base)
@@ -36,7 +38,7 @@ def check_steps():
     return base.numel()
 
 
-def check_cache(strided):
+def check_cache(strided, *, capture=True):
     backend = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
     torch.nn.Module.__init__(backend)
     backend.simulate_hif4 = True
@@ -66,9 +68,10 @@ def check_cache(strided):
     for _ in range(2):
         run()
     torch.npu.synchronize()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        outputs = run()
+    if capture:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            outputs = run()
     expected = torch.full_like(backing.cpu(), 17)
     cases = ([0, -1], [5, 2], [-1, -1], [-1, 0], [3, 1], [0, -1])
     changed_by_qdq = False
@@ -86,7 +89,10 @@ def check_cache(strided):
         for actual, reference in zip(eager, cpu):
             torch.testing.assert_close(actual.cpu(), reference, rtol=0, atol=0)
         changed_by_qdq |= not torch.equal(rotated[0].cpu(), eager[0].cpu())
-        graph.replay()
+        if capture:
+            graph.replay()
+        else:
+            outputs = run()
         torch.npu.synchronize()
         for actual, reference in zip(outputs, cpu):
             torch.testing.assert_close(actual.cpu(), reference, rtol=0, atol=0)
@@ -95,10 +101,15 @@ def check_cache(strided):
                 expected[slot // 2, (slot % 2) * 128 : (slot % 2 + 1) * 128] = cpu[1][row].flatten()
         torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
     assert changed_by_qdq
-    return {"strided": strided, "replays": len(cases), "q_k_and_history_exact": True, "qdq_changes_values": True}
+    return {
+        "strided": strided,
+        "replays" if capture else "calls": len(cases),
+        "q_k_and_history_exact": True,
+        "qdq_changes_values": True,
+    }
 
 
-def check_topk_history():
+def check_topk_history(*, capture=True):
     """Exercise actual sparse selection, with more cached tokens than TopK."""
     backend = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
     torch.nn.Module.__init__(backend)
@@ -140,9 +151,10 @@ def check_topk_history():
     for _ in range(2):
         run()
     torch.npu.synchronize()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        output = run()
+    if capture:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            output = run()
     for length in (4096, 4097, 4098):
         query.copy_(torch.randn(1, 32, 128, generator=generator).bfloat16().npu())
         # Make the appended token score highly so a stale length/cache read
@@ -154,7 +166,10 @@ def check_topk_history():
         before = cache.cpu()
         expected = before.clone()
         expected[slot // 512, slot % 512] = fake_quant_hif4_activation(keys.cpu())[0]
-        graph.replay()
+        if capture:
+            graph.replay()
+        else:
+            output = run()
         torch.npu.synchronize()
         captured = output.cpu()
         torch.testing.assert_close(cache.cpu(), expected, rtol=0, atol=0)
@@ -163,7 +178,11 @@ def check_topk_history():
         assert captured.numel() == 2048 and captured.min() >= 0 and captured.max() < length
         assert torch.unique(captured).numel() == 2048
         assert (captured == length - 1).any()
-    return {"history_lengths": [4096, 4097, 4098], "topk": 2048, "native_graph_eager_exact": True}
+    return {
+        "history_lengths": [4096, 4097, 4098],
+        "topk": 2048,
+        "native_graph_eager_exact" if capture else "eager_repeat_exact": True,
+    }
 
 
 if __name__ == "__main__":

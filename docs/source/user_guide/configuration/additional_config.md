@@ -107,6 +107,13 @@ W4A8 checkpoints do not exercise this path. Mixed HiF4 checkpoints also need
 `hif4_weights=true` for the existing packed expert path. This option does not
 enable MXFP8 MoE kernels, quantize expert activations or change the KV cache.
 
+With both A3 simulation flags (`mxfp8_linear` and `hif4_weights`) enabled,
+bias-free routed experts without expert parallelism decode only non-empty
+local groups after dispatch. Prefill can use more experts than a single
+decode token. The two BF16 grouped matmuls reuse one workspace sized for
+the larger projection across all local experts. The active group count
+can require device synchronization in eager mode.
+
 Without `mxfp8_linear`, HiF4 simulation requires Ascend 950, BF16 and no LoRA.
 Ascend 950 retains native MXFP8 and rejects the A3 simulation option. Indexer simulation
 supports eager or `FULL_DECODE_ONLY` with compilation mode `NONE`, using the base Kimi K3.1 backend with 128-dimensional

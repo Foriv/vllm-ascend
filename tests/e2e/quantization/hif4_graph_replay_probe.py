@@ -24,7 +24,7 @@ from vllm_ascend.quantization.hif4_format import (
 from vllm_ascend.quantization.hif4_workspace import HiF4Workspace
 
 
-def check_scale_bits(device, generator):
+def check_scale_bits(device, generator, *, capture=True):
     # Independent CPU bit-shift oracle: all 256 E6M2 codes, signed int32
     # extremes, NaN payloads and random L2/L3 patterns. No approximate tolerance.
     bits = torch.randint(-(1 << 31), 1 << 31, (4096, 1), generator=generator, dtype=torch.int32)
@@ -39,6 +39,8 @@ def check_scale_bits(device, generator):
     eager = unpack_hif4_scales(packed)
     for actual, expected in zip(eager, reference):
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    if not capture:
+        return
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         output = unpack_hif4_scales(packed)
