@@ -56,6 +56,81 @@ def _linear(rows=5, seed=13):
     return layer
 
 
+@pytest.mark.parametrize("projection", ["gate_up_proj", "down_proj"])
+def test_a3_shared_projection_decodes_once(runtime, monkeypatch, projection):
+    pools, state = runtime
+    config = SimpleNamespace(hif4_weights=True, mxfp8_linear=True)
+    monkeypatch.setattr(schemes, "get_ascend_config", lambda: SimpleNamespace(quantization_simulation_config=config))
+    scheme = schemes.AscendW4A4HiF4PseudoQuantLinearMethod()
+    layer = _linear()
+    layer.prefix = f"language_model.model.layers.1.block_sparse_moe.shared_experts.{projection}"
+    expected = dequantize_hif4_weight(layer.weight, layer.weight_scale)
+    calls = []
+
+    def record(*args):
+        calls.append(args[-1].data_ptr())
+        dequantize_hif4_linear_into(*args)
+
+    monkeypatch.setattr(schemes, "dequantize_hif4_linear_into", record)
+    scheme.process_weights_after_loading(layer)
+    first = layer.weight
+    assert first.dtype == torch.bfloat16 and not first.requires_grad
+    assert set(dict(layer.named_parameters())) == {"weight"}
+    assert not hasattr(layer, "weight_scale")
+    assert torch.equal(first.view(torch.int16), expected.view(torch.int16))
+    state.locked = True
+    scheme.process_weights_after_loading(layer)
+    for tokens in (0, 1, 22, 1):
+        x = torch.randn(tokens, 128).bfloat16()
+        bias = torch.randn(5).bfloat16() if tokens == 1 else None
+        actual = scheme.apply(layer, x, bias)
+        assert torch.equal(actual.view(torch.int16), F.linear(x, expected, bias).view(torch.int16))
+    assert layer.weight is first and calls == [first.data_ptr()] and not pools
+
+
+@pytest.mark.parametrize(
+    "a3, suffix",
+    [
+        (False, "block_sparse_moe.shared_experts.gate_up_proj"),
+        (False, "block_sparse_moe.shared_experts.down_proj"),
+        (True, "block_sparse_moe.experts.0.down_proj"),
+        (True, "block_sparse_moe.shared_experts.down_proj_extra"),
+        (True, "mlp.gate_up_proj"),
+    ],
+)
+def test_only_a3_shared_projections_leave_packed_path(runtime, monkeypatch, a3, suffix):
+    pools, _ = runtime
+    config = SimpleNamespace(hif4_weights=True, mxfp8_linear=a3)
+    monkeypatch.setattr(schemes, "get_ascend_config", lambda: SimpleNamespace(quantization_simulation_config=config))
+    scheme = schemes.AscendW4A4HiF4PseudoQuantLinearMethod()
+    layer = _linear()
+    layer.prefix = "language_model.model.layers.1." + suffix
+    weight, scale = layer.weight, layer.weight_scale
+    scheme.process_weights_after_loading(layer)
+    x = torch.randn(1, 128).bfloat16()
+    actual = scheme.apply(layer, x)
+    assert layer.weight is weight and layer.weight_scale is scale
+    assert pools[(weight.device, "linear")].buffers
+    assert torch.equal(actual, F.linear(x, dequantize_hif4_weight(weight, scale)))
+
+
+def test_a3_shared_decode_failure_keeps_original_parameters(runtime, monkeypatch):
+    config = SimpleNamespace(hif4_weights=True, mxfp8_linear=True)
+    monkeypatch.setattr(schemes, "get_ascend_config", lambda: SimpleNamespace(quantization_simulation_config=config))
+    scheme = schemes.AscendW4A4HiF4PseudoQuantLinearMethod()
+    layer = _linear()
+    layer.prefix = "model.layers.1.block_sparse_moe.shared_experts.down_proj"
+    weight, scale = layer.weight, layer.weight_scale
+
+    def fail(*args):
+        raise RuntimeError("injected shared decode failure")
+
+    monkeypatch.setattr(schemes, "dequantize_hif4_linear_into", fail)
+    with pytest.raises(RuntimeError, match="injected shared"):
+        scheme.process_weights_after_loading(layer)
+    assert layer.weight is weight and layer.weight_scale is scale
+
+
 def _moe(seed=17):
     layer = torch.nn.Module()
     layer.w13_weight = _param(_packed((2, 128, 32), seed))

@@ -114,6 +114,12 @@ decode token. The two BF16 grouped matmuls reuse one workspace sized for
 the larger projection across all local experts. The active group count
 can require device synchronization in eager mode.
 
+On the same A3 path, Kimi K3.1 shared experts decode their HiF4 `gate_up_proj`
+and `down_proj` once at load time. Each layer keeps the resulting BF16
+weights and releases the packed weights and scales. Budget two bytes per
+shared weight across all layers. The shared projections use BF16 Linear
+directly on each forward pass. The checkpoint on disk stays packed.
+
 Without `mxfp8_linear`, HiF4 simulation requires Ascend 950, BF16 and no LoRA.
 Ascend 950 retains native MXFP8 and rejects the A3 simulation option. Indexer simulation
 supports eager or `FULL_DECODE_ONLY` with compilation mode `NONE`, using the base Kimi K3.1 backend with 128-dimensional
