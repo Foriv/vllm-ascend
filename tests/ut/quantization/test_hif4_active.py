@@ -126,6 +126,50 @@ def test_byte_tables_keep_every_bit_pattern_and_signed_zero():
         assert torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
 
 
+def test_pair_table_against_all_mantissas_and_e6m2_scales():
+    decoder = active._A3TileDecoder(torch.device("cpu"))
+    assert decoder.pairs.dtype == torch.int32 and decoder.pairs.shape == (256,)
+    byte = torch.arange(256, dtype=torch.int32)
+    # Cross all 256 mantissa pairs with every exponent/mantissa combination.
+    # Alternate flags so each row includes all four L2/L3 bit combinations.
+    packed = byte.to(torch.uint8).reshape(1, -1).expand(256, -1)
+    scales = ((byte | 0x5555AA00)[:, None]).expand(256, 8)
+    assert not packed.is_contiguous() and not scales.is_contiguous()
+    scales = scales.view(torch.float32)
+    ref = dequantize_hif4_weight_stack(packed[None], scales[None], dtype=torch.float32)[0]
+    decoded = decoder(packed, scales, block_size=64, dtype=torch.bfloat16)
+    assert torch.equal(decoded.float().view(torch.int32), ref.view(torch.int32))
+
+
+@pytest.mark.parametrize("ids", [[0, 1, 2, 3], [1, 3]])
+def test_a3_tile_budget_leaves_default_decoder_unchanged(monkeypatch, ids):
+    layer = _layer(4)
+    packed, scales = layer.w13_weight, layer.w13_weight_scale
+    decoder = active._A3TileDecoder(torch.device("cpu"))
+    selected = torch.tensor(ids)
+    out = torch.empty(len(ids), 64, 256, dtype=torch.bfloat16)
+    seen = []
+
+    def record(w, s, **kwargs):
+        seen.append(w.numel() * 2)
+        return decoder(w, s, **kwargs)
+
+    # Force a non-aligned last tile in both the gathered and full stacks.
+    monkeypatch.setattr(active, "_A3_TILE_ELEMENTS", 65 * 64)
+    active._decode_active(packed, scales, selected, out, record)
+    assert seen == [65 * 64, 65 * 64, 65 * 64, 61 * 64] * len(ids)
+    seen.clear()
+    ref = dequantize_hif4_weight_stack(packed, scales, decode_tile=record)
+    assert seen == [packed.numel() * 2]
+    assert torch.equal(out.view(torch.int16), ref[ids].transpose(1, 2).view(torch.int16))
+
+
+def test_reject_invalid_tile_size():
+    layer = _layer(1)
+    with pytest.raises(ValueError, match="tile_elements"):
+        dequantize_hif4_weight_stack(layer.w13_weight, layer.w13_weight_scale, tile_elements=0)
+
+
 def test_eager_dispatch_keeps_router_metadata_and_packed_parameters(simulation, monkeypatch):
     _, pools = simulation
     layer = _layer(3)

@@ -182,6 +182,7 @@ def dequantize_hif4_weight_stack(
     out: torch.Tensor | None = None,
     *,
     decode_tile: Callable[..., torch.Tensor] | None = None,
+    tile_elements: int | None = None,
 ) -> torch.Tensor:
     """逐专家还原 MoE 的 fused 权重栈 ``[E, out, in // 2] -> [E, out, in]``。
 
@@ -221,7 +222,13 @@ def dequantize_hif4_weight_stack(
         raise ValueError("HiF4 MoE reduction dimension/scale groups do not match")
     # Batch small experts; split a large expert into row tiles. Never flatten
     # a whole noncontiguous stack (which could allocate a full-sized copy).
-    rows_per_tile = max(1, HIF4_DECODE_TILE_ELEMENTS // in_features)
+    # Private decoders can budget their own temporaries. Default callers
+    # (including Ascend 950 graph capture) keep the original tile shapes.
+    if tile_elements is None:
+        tile_elements = HIF4_DECODE_TILE_ELEMENTS
+    elif tile_elements <= 0:
+        raise ValueError("HiF4 tile_elements must be positive")
+    rows_per_tile = max(1, tile_elements // in_features)
     if decode_tile is None:
         decode_tile = dequantize_hif4_weight
     experts_per_tile = max(1, rows_per_tile // max(1, out_features))

@@ -114,6 +114,10 @@ decode token. The two BF16 grouped matmuls reuse one workspace sized for
 the larger projection across all local experts. The active group count
 can require device synchronization in eager mode.
 
+The A3 routed decoder uses a 256-entry table to unpack each byte into two
+BF16 mantissas. It applies the HiF4 group scales in bounded tiles before
+the grouped matmuls. Ascend 950 retains its existing decoder and tile size.
+
 On the same A3 path, Kimi K3.1 shared experts decode their HiF4 `gate_up_proj`
 and `down_proj` once at load time. Each layer keeps the resulting BF16
 weights and releases the packed weights and scales. Budget two bytes per
