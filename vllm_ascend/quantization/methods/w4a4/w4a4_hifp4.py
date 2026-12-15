@@ -5,7 +5,7 @@
 W4A4_HIFP4 and W4A8_HIFP4_MXFP8 describe checkpoint formats. This opt-in
 implementation simulates only their W4 weights: activations remain BF16.
 It does not provide A4/A8 activation rounding or native 4-bit compute.
-Packed weights stay resident; every call borrows reusable BF16 scratch.
+Routed weights stay packed. Shared projections may opt in to resident BF16.
 """
 
 from typing import Any
@@ -67,8 +67,15 @@ class _BF16LayerView:
 class AscendW4A4HiF4PseudoQuantLinearMethod(AscendLinearScheme):
     def __init__(self) -> None:
         _require_weight_simulation()
+        config = get_ascend_config().quantization_simulation_config
+        self._resident_shared = getattr(config, "hif4_resident_shared", False) is True
         # The checkpoint's global group_size=32 belongs to MXFP, not HiF4.
         self.group_size = HIF4_BLOCK_SIZE
+
+    def _is_resident_shared(self, layer: torch.nn.Module) -> bool:
+        return self._resident_shared and getattr(layer, "prefix", "").endswith(
+            (".block_sparse_moe.shared_experts.gate_up_proj", ".block_sparse_moe.shared_experts.down_proj")
+        )
 
     def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
         _scale_columns(input_size)
@@ -90,16 +97,32 @@ class AscendW4A4HiF4PseudoQuantLinearMethod(AscendLinearScheme):
     def apply(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None, tp_rank: int | None = 0
     ) -> torch.Tensor:
+        if self._is_resident_shared(layer):
+            with torch.no_grad():
+                return F.linear(x, layer.weight, bias)
         shape = (layer.weight.shape[0], layer.weight.shape[1] * 2)
         workspace, locked = get_hif4_workspace(layer.weight.device, "linear")
         with workspace.lease((shape,), locked=locked) as (weight,), torch.no_grad():
             dequantize_hif4_linear_into(layer.weight, layer.weight_scale, weight)
             return F.linear(x, weight, bias)
 
+    @torch.no_grad()
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        shared = self._is_resident_shared(layer)
+        if shared and layer.weight.dtype == torch.bfloat16 and not hasattr(layer, "weight_scale"):
+            return
         _validate_packed(layer.weight, layer.weight_scale)
+        shape = (layer.weight.shape[0], layer.weight.shape[1] * 2)
+        if shared:
+            # Use the same bounded decoder as the scratch path. Replace the
+            # packed pair only once the entire projection has been decoded.
+            weight = layer.weight.new_empty(shape, dtype=torch.bfloat16)
+            dequantize_hif4_linear_into(layer.weight, layer.weight_scale, weight)
+            layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+            del layer.weight_scale
+            return
         workspace, locked = get_hif4_workspace(layer.weight.device, "linear")
-        workspace.reserve(((layer.weight.shape[0], layer.weight.shape[1] * 2),), locked=locked)
+        workspace.reserve((shape,), locked=locked)
 
 
 @register_scheme("W4A4_HIFP4", "moe")

@@ -163,3 +163,18 @@ def test_weight_simulation_rejects_fused_or_nz_weight_ownership(feature):
         setattr(config, feature, True)
     with pytest.raises(ValueError, match="Layerwise HiF4"):
         ascend_config.AscendConfig.validate_hif4_layerwise(config)
+
+
+@pytest.mark.parametrize("option", ["hif4_resident_shared"])
+def test_hif4_optimization_requires_simulated_weights(monkeypatch, option):
+    monkeypatch.setattr(ascend_config, "is_950", lambda: True)
+    assert getattr(QuantizationSimulationConfig(hif4_weights=True), option) is False
+    with pytest.raises(ValueError, match="hif4_weights"):
+        QuantizationSimulationConfig(**{option: True}).validate_runtime(_runtime())
+    for eager in (True, False):
+        runtime = _runtime()
+        runtime.model_config.enforce_eager = eager
+        runtime.compilation_config = SimpleNamespace(
+            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
+        )
+        QuantizationSimulationConfig(hif4_weights=True, **{option: True}).validate_runtime(runtime)
