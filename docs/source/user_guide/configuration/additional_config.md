@@ -83,14 +83,32 @@ The details of each configuration option are as follows:
 <span id="quantization_simulation_config"></span>**quantization_simulation_config**
 
 `quantization_simulation_config` is an optional typed dictionary for numerical
-experiments. Both fields default to `false`; ordinary inference is unchanged.
+experiments. All fields default to `false`.
 
 | Name | Type | Default | Behavior |
 | ---- | ---- | ------- | -------- |
-| `quantization_simulation_config.hif4_weights` | bool | `false` | Permit weight-only simulation of ModelSlim `W4A4_HIFP4` and `W4A8_HIFP4_MXFP8` checkpoints. Keep packed weights resident and decode each executing layer into reusable BF16 workspace. Use eager or `FULL_DECODE_ONLY` with compilation mode `NONE`; Indexer simulation can be enabled independently. Requires non-fused ND execution; MoE activations remain BF16. |
+| `quantization_simulation_config.hif4_weights` | bool | `false` | Permit weight-only simulation of ModelSlim `W4A4_HIFP4` and `W4A8_HIFP4_MXFP8` checkpoints. Ascend 950 keeps packed weights resident and decodes each executing layer into reusable BF16 workspace. Use eager or `FULL_DECODE_ONLY` with compilation mode `NONE` on Ascend 950. See the A3 eager rules below. Indexer simulation can be enabled independently. Requires non-fused ND execution and BF16 MoE activations. |
 | `quantization_simulation_config.indexer_hif4` | bool | `false` | Apply a HiF4 quantize/dequantize round trip to Kimi K3.1 Indexer Q and each new K after Hadamard. Store restored K in the ordinary BF16 cache for BF16 Lightning Indexer. Requires `indexer_kv_dtype=auto`; the main KV cache remains independently configured. |
+| `quantization_simulation_config.mxfp8_linear` | bool | `false` | Experimental A3 software simulation for Kimi K3.1 ModelSlim MXFP8 Linear projections. Decode weights at load time and round activations on each call. |
 
-The implementation requires Ascend 950, BF16 and no LoRA. Indexer simulation
+The A3 path requires Kimi K3.1, ModelSlim (`--quantization ascend`), BF16,
+`--enforce-eager`, TP1 and no LoRA. A mixed checkpoint can use all three
+simulation flags together with `--attention_config.indexer_kv_dtype auto`.
+
+```shell
+--additional-config '{"weight_nz_mode":0,"quantization_simulation_config":{"mxfp8_linear":true,"hif4_weights":true,"indexer_hif4":true}}'
+```
+
+The software path applies only to `W8A8_MXFP8` Linear projections. It decodes
+E4M3FN weights once using one E8M0 scale per 32 input channels. Each forward
+simulates dynamic E4M3FN rounding with the maximum-exponent scale algorithm
+before BF16 Linear. Provision memory for the expanded BF16 weights. Integer
+W4A8 checkpoints do not exercise this path. Mixed HiF4 checkpoints also need
+`hif4_weights=true` for the existing packed expert path. This option does not
+enable MXFP8 MoE kernels, quantize expert activations or change the KV cache.
+
+Without `mxfp8_linear`, HiF4 simulation requires Ascend 950, BF16 and no LoRA.
+Ascend 950 retains native MXFP8 and rejects the A3 simulation option. Indexer simulation
 supports eager or `FULL_DECODE_ONLY` with compilation mode `NONE`, using the base Kimi K3.1 backend with 128-dimensional
 heads, without context parallelism. See [HiF4 simulation](../feature_guide/hif4_simulation.md)
 for the numerical scope and validation limits.

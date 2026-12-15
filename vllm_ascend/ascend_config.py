@@ -495,11 +495,23 @@ class QuantizationSimulationConfig:
 
     hif4_weights: bool = False
     indexer_hif4: bool = False
+    mxfp8_linear: bool = False
 
     def validate_runtime(self, vc: VllmConfig) -> None:
-        if not (self.hif4_weights or self.indexer_hif4):
+        if not (self.hif4_weights or self.indexer_hif4 or self.mxfp8_linear):
             return
-        if not is_950() or str(vc.model_config.dtype) != "torch.bfloat16":
+        if self.mxfp8_linear:
+            if not get_current_hardware_profile().supports(HardwareCapability.MXFP8_LINEAR_SIMULATION):
+                raise ValueError("MXFP8 Linear simulation requires Ascend A3")
+            if (
+                vc.model_config.hf_config.model_type != "kimi_k31"
+                or vc.model_config.quantization != "ascend"
+                or str(vc.model_config.dtype) != "torch.bfloat16"
+                or not vc.model_config.enforce_eager
+                or vc.parallel_config.tensor_parallel_size != 1
+            ):
+                raise ValueError("MXFP8 Linear simulation requires Kimi K3.1 ModelSlim, BF16, eager, TP1")
+        elif not is_950() or str(vc.model_config.dtype) != "torch.bfloat16":
             raise ValueError("HiF4 simulation currently requires Ascend 950 and model dtype bfloat16.")
         if not vc.model_config.enforce_eager:
             from vllm.config import CompilationMode, CUDAGraphMode
@@ -513,7 +525,7 @@ class QuantizationSimulationConfig:
                 )
         if vc.lora_config is not None:
             raise ValueError("HiF4 simulation does not support LoRA.")
-        if self.hif4_weights:
+        if self.hif4_weights or self.mxfp8_linear:
             pc = vc.parallel_config
             if getattr(pc, "enable_dbo", False) or getattr(pc, "enable_eplb", False):
                 raise ValueError("Layerwise HiF4 does not support DBO or EPLB")
@@ -871,7 +883,7 @@ class AscendConfig:
 
         vc = vllm_config
         self.quantization_simulation_config.validate_runtime(vc)
-        if self.quantization_simulation_config.hif4_weights:
+        if self.quantization_simulation_config.hif4_weights or self.quantization_simulation_config.mxfp8_linear:
             self.validate_hif4_layerwise()
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):

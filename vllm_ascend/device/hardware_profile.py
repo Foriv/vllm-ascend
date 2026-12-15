@@ -106,6 +106,8 @@ class HardwareCapability(Enum):
     ENGRAM_ROTATED_GATE = auto()
     # Decode native FP8 codes and E8M0 group scales in Engram table lookups.
     ENGRAM_MXFP8 = auto()
+    # Software Linear DQ/QDQ only. Does not grant native MX weight support.
+    MXFP8_LINEAR_SIMULATION = auto()
     # Node-local shared INT8 Engram tables can use the A3 Host VMM backend.
     ENGRAM_LOCAL_HOST_VMM = auto()
     # Enable dynamic-MX norm fusion and the associated ``wo_a`` weight-layout contract.
@@ -410,6 +412,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.MXFP8_LINEAR_SIMULATION,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,

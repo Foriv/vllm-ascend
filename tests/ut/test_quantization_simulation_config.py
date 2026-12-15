@@ -9,6 +9,8 @@ from vllm.config import CompilationMode, CUDAGraphMode
 
 from vllm_ascend import ascend_config
 from vllm_ascend.ascend_config import QuantizationSimulationConfig
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 
 
 def _runtime():
@@ -23,6 +25,39 @@ def _runtime():
             uva=SimpleNamespace(cpu_offload_gb=0), prefetch=SimpleNamespace(offload_group_size=0)
         ),
     )
+
+
+@pytest.mark.parametrize("hif4", [True, False])
+def test_mxfp8_linear_is_opt_in_k31_a3_eager_only(monkeypatch, hif4):
+    config = QuantizationSimulationConfig(mxfp8_linear=True, hif4_weights=hif4)
+    runtime = _runtime()
+    runtime.model_config.quantization = "ascend"
+    runtime.parallel_config.tensor_parallel_size = 1
+    monkeypatch.setattr(
+        ascend_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    with pytest.raises(ValueError, match="Ascend A3"):
+        config.validate_runtime(runtime)
+    monkeypatch.setattr(
+        ascend_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    config.validate_runtime(runtime)
+    for obj, field, invalid in (
+        (runtime.model_config, "enforce_eager", False),
+        (runtime.model_config, "dtype", torch.float16),
+        (runtime.model_config.hf_config, "model_type", "other"),
+        (runtime.model_config, "quantization", "compressed-tensors"),
+        (runtime.parallel_config, "tensor_parallel_size", 2),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, field, invalid)
+            with pytest.raises(ValueError, match="Kimi K3.1"):
+                config.validate_runtime(runtime)
+    combined = QuantizationSimulationConfig(mxfp8_linear=True, hif4_weights=hif4, indexer_hif4=True)
+    combined.validate_runtime(runtime)
+    runtime.attention_config.indexer_kv_dtype = "int8"
+    with pytest.raises(ValueError, match="indexer_kv_dtype=auto"):
+        combined.validate_runtime(runtime)
 
 
 def test_simulation_defaults_do_not_constrain_existing_runtime():

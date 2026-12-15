@@ -893,6 +893,20 @@ class AscendModelSlimConfig(QuantizationConfig):
 
                 logger.debug("Select AscendUnquantizedLinearMethod for %s (layer=%s)", prefix, "LinearBase")
                 return AscendUnquantizedLinearMethod()
+            if (
+                quant_type == "W8A8_MXFP8"
+                # The root config is checked in validate_runtime. vLLM installs
+                # the nested text config when constructing Kimi's projections.
+                and model_type in ("kimi_k31", "kimi_linear")
+                and get_current_hardware_profile().supports(HardwareCapability.MXFP8_LINEAR_SIMULATION)
+            ):
+                from vllm_ascend.ascend_config import get_ascend_config
+
+                if get_ascend_config().quantization_simulation_config.mxfp8_linear:
+                    from ..methods.w8a8.mxfp8_simulated_linear import SimulatedMXFP8LinearMethod
+
+                    logger.info_once("Using A3 software MXFP8 Linear for %s", model_type)
+                    return SimulatedMXFP8LinearMethod()
             layer_type = (
                 "ds_linear"
                 if model_type in ("deepseek_v4", "deepseek_v41") and quant_type == "W8A8_MXFP8"

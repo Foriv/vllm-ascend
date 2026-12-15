@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+from vllm.model_executor.layers.linear import LinearBase
+
+from vllm_ascend import ascend_config
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import WeightFormat, get_hardware_profile
+from vllm_ascend.quantization.configs import modelslim_config
+from vllm_ascend.quantization.methods.w8a8.mxfp8_simulated_linear import SimulatedMXFP8LinearMethod
+
+
+def test_load_merged_projection_then_reuse_bf16_weight():
+    method = SimulatedMXFP8LinearMethod()
+    layer = torch.nn.Module()
+
+    def loader(param, shard, shard_id):
+        assert shard.dtype == torch.uint8
+        param.data[shard_id : shard_id + 1].copy_(shard)
+
+    method.create_weights(layer, 64, [1, 1], 64, 2, torch.bfloat16, weight_loader=loader)
+    for i, value in enumerate([-2.5, 1.25]):
+        w = torch.full((1, 64), value).to(torch.float8_e4m3fn)
+        layer.weight.weight_loader(layer.weight, w, i)
+        layer.weight_scale.weight_loader(layer.weight_scale, torch.tensor([[126, 128]], dtype=torch.uint8), shard_id=i)
+    method.process_weights_after_loading(layer)
+    weight = layer.weight
+    expected = torch.tensor([[-1.25, -5.0], [0.625, 2.5]], dtype=torch.bfloat16).repeat_interleave(32, 1)
+    assert torch.equal(weight, expected) and weight.dtype == torch.bfloat16
+    assert not weight.requires_grad and not hasattr(layer, "weight_scale")
+    method.process_weights_after_loading(layer)
+    for value in (1.0625, -1.1875):
+        x = torch.full((2, 3, 64), value, dtype=torch.bfloat16)
+        bias = torch.tensor([1.0, -2.0])
+        rounded = torch.full_like(x, 1.0 if value > 0 else -1.25)
+        y = method.apply(layer, x, bias)
+        assert torch.equal(y, torch.nn.functional.linear(rounded, expected, bias.bfloat16()))
+        assert layer.weight is weight
+
+
+def test_missing_scale_and_bad_input_rejected():
+    method = SimulatedMXFP8LinearMethod()
+    layer = torch.nn.Module()
+    method.create_weights(layer, 64, [2], 64, 2, torch.bfloat16)
+    with pytest.raises(ValueError, match="E4M3"):
+        layer.weight.weight_loader(layer.weight, torch.ones(2, 64))
+    layer.weight.weight_loader(layer.weight, torch.zeros_like(layer.weight))
+    with pytest.raises(ValueError, match="E8M0"):
+        layer.weight_scale.weight_loader(layer.weight_scale, torch.ones(2, 2))
+    with pytest.raises(ValueError, match="Incomplete"):
+        method.process_weights_after_loading(layer)
+
+
+@pytest.mark.parametrize("device", [AscendDeviceType.A3, AscendDeviceType.A5])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("recipe", ["W8A8_MXFP8", "W8A8_DYNAMIC"])
+def test_only_opted_in_a3_mxfp8_uses_simulation(monkeypatch, device, enabled, recipe):
+    profile = get_hardware_profile(device)
+    assert profile.supports_weight_format(WeightFormat.MXFP8) == (device == AscendDeviceType.A5)
+    config = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k31")))
+    options = ascend_config.QuantizationSimulationConfig(mxfp8_linear=enabled)
+    monkeypatch.setattr(
+        ascend_config, "get_ascend_config", lambda: SimpleNamespace(quantization_simulation_config=options)
+    )
+    monkeypatch.setattr(modelslim_config, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(modelslim_config, "get_current_vllm_config", lambda: config)
+    native = MagicMock()
+    monkeypatch.setattr(modelslim_config, "create_scheme_for_layer", native)
+    prefix = "model.layers.0.mlp.down_proj"
+    quant = modelslim_config.AscendModelSlimConfig({prefix + ".weight": recipe})
+    method = quant.get_quant_method(MagicMock(spec=LinearBase), prefix)
+    if device == AscendDeviceType.A3 and enabled and recipe == "W8A8_MXFP8":
+        assert isinstance(method, SimulatedMXFP8LinearMethod)
+        native.assert_not_called()
+    else:
+        native.assert_called_once_with(recipe, prefix, "linear")
+        assert method is not None and method.quant_method is native.return_value
+
+
+def test_nested_kimi_text_kda_uses_software_linear(monkeypatch):
+    # The multimodal root is kimi_k31. The effective config inside KDA
+    # construction belongs to its text model.
+    runtime = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_linear")))
+    options = ascend_config.QuantizationSimulationConfig(mxfp8_linear=True, hif4_weights=True, indexer_hif4=True)
+    monkeypatch.setattr(modelslim_config, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(
+        modelslim_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    monkeypatch.setattr(
+        ascend_config, "get_ascend_config", lambda: SimpleNamespace(quantization_simulation_config=options)
+    )
+    prefix = "model.layers.0.self_attn"
+    shards = ["q_proj", "k_proj", "v_proj"]
+    config = modelslim_config.AscendModelSlimConfig({f"{prefix}.{key}.weight": "W8A8_MXFP8" for key in shards})
+    config.packed_modules_mapping = {"in_proj_qkv": shards}
+    monkeypatch.setattr(config, "_update_packed_modules_mapping", lambda model_type: None)
+    method = config.get_quant_method(MagicMock(spec=LinearBase), f"{prefix}.in_proj_qkv")
+    assert isinstance(method, SimulatedMXFP8LinearMethod)
