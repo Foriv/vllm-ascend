@@ -5,7 +5,7 @@
 W4A4_HIFP4 and W4A8_HIFP4_MXFP8 describe checkpoint formats. This opt-in
 implementation simulates only their W4 weights: activations remain BF16.
 It does not provide A4/A8 activation rounding or native 4-bit compute.
-Routed weights stay packed. A3 eager keeps decoded shared projections in
+Routed weights stay packed. A3 keeps decoded shared projections in
 BF16; Ascend 950 continues to borrow scratch for both types of expert.
 """
 
@@ -68,14 +68,14 @@ class _BF16LayerView:
 class AscendW4A4HiF4PseudoQuantLinearMethod(AscendLinearScheme):
     def __init__(self) -> None:
         _require_weight_simulation()
-        # validate_runtime restricts this option to Kimi K3.1 on A3, TP1 eager.
+        # validate_runtime restricts this option to Kimi K3.1 on A3, TP1.
         config = get_ascend_config().quantization_simulation_config
-        self._a3_eager = getattr(config, "mxfp8_linear", False) is True
+        self._a3_simulation = getattr(config, "mxfp8_linear", False) is True
         # The checkpoint's global group_size=32 belongs to MXFP, not HiF4.
         self.group_size = HIF4_BLOCK_SIZE
 
     def _is_resident_shared(self, layer: torch.nn.Module) -> bool:
-        return self._a3_eager and getattr(layer, "prefix", "").endswith(
+        return self._a3_simulation and getattr(layer, "prefix", "").endswith(
             (".block_sparse_moe.shared_experts.gate_up_proj", ".block_sparse_moe.shared_experts.down_proj")
         )
 
@@ -189,7 +189,7 @@ class AscendW4A4HiF4PseudoQuantFusedMoEMethod(AscendMoEScheme):
             _validate_packed(getattr(layer, name), getattr(layer, f"{name}_scale"))
         if layer.w13_weight.device != layer.w2_weight.device:
             raise ValueError("HiF4 MoE matrices must reside on the same device")
-        # Only the validated A3 TP1 eager recipe enables mxfp8_linear. Keep
+        # Only the A3 TP1 recipe enables mxfp8_linear. Keep
         # the full-stack delegate and its capture contract on Ascend 950.
         config = get_ascend_config().quantization_simulation_config
         moe = getattr(layer, "moe_config", None)

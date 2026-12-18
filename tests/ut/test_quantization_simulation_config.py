@@ -28,7 +28,7 @@ def _runtime():
 
 
 @pytest.mark.parametrize("hif4", [True, False])
-def test_mxfp8_linear_is_opt_in_k31_a3_eager_only(monkeypatch, hif4):
+def test_mxfp8_linear_is_opt_in_k31_a3(monkeypatch, hif4):
     config = QuantizationSimulationConfig(mxfp8_linear=True, hif4_weights=hif4)
     runtime = _runtime()
     runtime.model_config.quantization = "ascend"
@@ -65,6 +65,36 @@ def test_simulation_defaults_do_not_constrain_existing_runtime():
     # Layerwise reuse is the HiF4 weight implementation, not another mode.
     with pytest.raises(ValueError):
         QuantizationSimulationConfig(hif4_weights_layerwise=True)
+
+
+@pytest.mark.parametrize("sizes", [[1, 2, 4, 8], [2, 4, 8, 16, 32]])
+def test_a3_batched_decode_graph_requires_full_simulation(monkeypatch, sizes):
+    monkeypatch.setattr(
+        ascend_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    runtime = _runtime()
+    runtime.model_config.quantization = "ascend"
+    runtime.model_config.enforce_eager = False
+    runtime.parallel_config.tensor_parallel_size = 1
+    runtime.scheduler_config = SimpleNamespace(max_num_seqs=max(sizes))
+    runtime.compilation_config = SimpleNamespace(
+        mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, cudagraph_capture_sizes=sizes
+    )
+    options = QuantizationSimulationConfig(mxfp8_linear=True, hif4_weights=True, indexer_hif4=True)
+    options.validate_runtime(runtime)
+    for weights, indexer in [(False, True), (True, False), (False, False)]:
+        with pytest.raises(ValueError, match="A3 decode graphs"):
+            QuantizationSimulationConfig(
+                mxfp8_linear=True, hif4_weights=weights, indexer_hif4=indexer
+            ).validate_runtime(runtime)
+    for obj, field, invalid in (
+        (runtime.compilation_config, "mode", CompilationMode.VLLM_COMPILE),
+        (runtime.compilation_config, "cudagraph_mode", CUDAGraphMode.PIECEWISE),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, field, invalid)
+            with pytest.raises(ValueError, match="A3 decode graphs|FULL_DECODE_ONLY"):
+                options.validate_runtime(runtime)
 
 
 def test_simulation_typed_options_and_main_cache_independence(monkeypatch):

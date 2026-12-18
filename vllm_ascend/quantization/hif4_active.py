@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A3 eager HiF4 decoding after dispatch, in the original expert order."""
+"""A3 HiF4 decoding after dispatch, in the original expert order."""
 
 import torch
 import torch_npu
@@ -58,7 +58,9 @@ class _A3TileDecoder:
         return decoded.reshape(weight.shape[0], weight.shape[1] * HIF4_MANTISSA_PER_BYTE).to(dtype)
 
 
-def _active_groups(groups: torch.Tensor, group_type: int, experts: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _active_groups(
+    groups: torch.Tensor, group_type: int, experts: int, *, decode_rows: int | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     if groups.ndim != 1 or groups.numel() != experts:
         raise ValueError("HiF4 requires one routing group per local expert")
     if group_type == 1:
@@ -67,9 +69,18 @@ def _active_groups(groups: torch.Tensor, group_type: int, experts: int) -> tuple
         counts = torch.cat((groups[:1], groups[1:] - groups[:-1]))
     else:
         raise ValueError(f"Unsupported HiF4 group_list_type {group_type}")
-    # Eager only: dynamic nonzero can synchronize. Preserve dispatcher order
-    # so input rows, router weights and combine metadata need no permutation.
-    ids = torch.nonzero(counts > 0, as_tuple=False).flatten()
+    if decode_rows is None:
+        # Eager prefill may dispatch many rows to a small subset of experts.
+        ids = torch.nonzero(counts > 0, as_tuple=False).flatten()
+    else:
+        # Each dispatched row can add at most one expert. The bound scales
+        # with the captured batch, including padding. Positive scores put
+        # active experts first, in dispatch order, then zero-count groups.
+        capacity = min(decode_rows, experts)
+        if capacity == experts:
+            return torch.arange(experts, device=counts.device), counts
+        priority = torch.arange(experts, 0, -1, device=counts.device, dtype=torch.float32)
+        ids = torch.topk(priority * (counts > 0), capacity).indices
     return ids, counts.index_select(0, ids)
 
 
@@ -102,7 +113,10 @@ def _active_gmm(inputs: MoEMlpComputeInput, x: torch.Tensor, name: str, decoder:
         raise ValueError("HiF4 requires dispatched rows and ND [experts, in, out] weights")
     if x.shape[0] == 0:
         return x.new_empty((0, packed.shape[1]))
-    ids, counts = _active_groups(inputs.group_list, inputs.group_list_type, packed.shape[0])
+    capturing = x.device.type == "npu" and torch.npu.is_current_stream_capturing()
+    ids, counts = _active_groups(
+        inputs.group_list, inputs.group_list_type, packed.shape[0], decode_rows=x.shape[0] if capturing else None
+    )
     if not ids.numel():
         raise ValueError("Non-empty routed rows require at least one active expert")
     shape = (ids.numel(), x.shape[-1], packed.shape[1])

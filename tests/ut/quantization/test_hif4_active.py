@@ -106,6 +106,45 @@ def test_other_paths_keep_full_workspace(simulation, a3, bias, ep):
     assert set(pools) == {"moe"} and not scheme._active_only
 
 
+@pytest.mark.parametrize("kind", [0, 1])
+@pytest.mark.parametrize(
+    "selected",
+    [list(range(32)), list(range(192, 256)), [255, 0, 89, 124] * 32, [12] * 48, list(range(256)), [15] * 512],
+)
+def test_decode_groups_keep_dispatch_order_without_dynamic_nonzero(monkeypatch, kind, selected):
+    counts = torch.bincount(torch.tensor(selected), minlength=256)
+    groups = counts if kind else counts.cumsum(0)
+    expected = torch.tensor(sorted(selected))
+    monkeypatch.setattr(torch, "nonzero", lambda *a, **kw: pytest.fail("dynamic nonzero during capture"))
+    ids, sizes = active._active_groups(groups, kind, 256, decode_rows=len(selected))
+    assert ids.shape == sizes.shape == (min(len(selected), 256),)
+    assert torch.equal(sizes, counts.index_select(0, ids))
+    assert torch.equal(torch.repeat_interleave(ids, sizes), expected)
+
+
+@pytest.mark.parametrize("batch,capacity", [(2, 2), (3, 4), (4, 4), (8, 8), (16, 16)])
+def test_padded_decode_tracks_changed_routes_and_preserves_weight_bits(batch, capacity):
+    layer = _layer(256)
+    decoder = active._A3TileDecoder(torch.device("cpu"))
+    packed, scale = layer.w2_weight, layer.w2_weight_scale
+    weights = torch.empty((capacity * 16, 128, 64), dtype=torch.bfloat16)
+    full = dequantize_hif4_weight_stack(packed, scale).transpose(1, 2)
+    rng = torch.Generator().manual_seed(17)
+    for routes in (
+        torch.arange(240, 256).repeat(batch),
+        torch.randperm(256, generator=rng)[: batch * 16],
+        torch.cat([torch.randperm(256, generator=rng)[:16] for _ in range(batch)]),
+    ):
+        counts = torch.bincount(routes, minlength=256)
+        ids, sizes = active._active_groups(counts, 1, 256, decode_rows=capacity * 16)
+        active._decode_active(packed, scale, ids, weights, decoder)
+        used = sizes > 0
+        expected = counts.nonzero().flatten()
+        assert torch.equal(ids[used], expected)
+        assert torch.equal(sizes[used], counts[expected])
+        assert torch.equal(weights[used].view(torch.int16), full[expected].view(torch.int16))
+
+
 def test_reject_unknown_grouping():
     with pytest.raises(ValueError, match="group_list_type"):
         active._active_groups(torch.ones(4), 2, 4)

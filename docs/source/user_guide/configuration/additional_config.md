@@ -92,10 +92,16 @@ experiments. All fields default to `false`.
 | `quantization_simulation_config.mxfp8_linear` | bool | `false` | Experimental A3 software simulation for Kimi K3.1 ModelSlim MXFP8 Linear projections. Decode weights at load time and round activations on each call. |
 
 The A3 path requires Kimi K3.1, ModelSlim (`--quantization ascend`), BF16,
-`--enforce-eager`, TP1 and no LoRA. A mixed checkpoint can use all three
-simulation flags together with `--attention_config.indexer_kv_dtype auto`.
+TP1 and no LoRA. Use `--enforce-eager` for eager execution. Experimental
+batched decode graphs require all three simulation flags, compilation mode
+`NONE`, `FULL_DECODE_ONLY` and `--attention_config.indexer_kv_dtype auto`.
+For example, to capture four sizes on one A3 device, omit `--enforce-eager`
+and add the following options:
 
 ```shell
+--max-num-seqs 8 \
+--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8]}' \
+--attention_config.indexer_kv_dtype auto \
 --additional-config '{"weight_nz_mode":0,"quantization_simulation_config":{"mxfp8_linear":true,"hif4_weights":true,"indexer_hif4":true}}'
 ```
 
@@ -109,10 +115,14 @@ enable MXFP8 MoE kernels, quantize expert activations or change the KV cache.
 
 With both A3 simulation flags (`mxfp8_linear` and `hif4_weights`) enabled,
 bias-free routed experts without expert parallelism decode only non-empty
-local groups after dispatch. Prefill can use more experts than a single
-decode token. The two BF16 grouped matmuls reuse one workspace sized for
-the larger projection across all local experts. The active group count
-can require device synchronization in eager mode.
+local groups in eager execution, including prefill. Each captured decode
+batch instead reserves one slot per dispatched row, capped by the number
+of local experts. The graph reselects experts and group counts on device
+on every replay. For example, four requests with Top16 routing need at
+most 64 slots. Overlapping routes leave zero-count groups whose weights
+are still decoded. Larger capture sizes can therefore cost more than eager
+execution. Both BF16 grouped matmuls reuse the same workspace sized for
+the larger projection across all local experts.
 
 The A3 routed decoder uses a 256-entry table to unpack each byte into two
 BF16 mantissas. It applies the HiF4 group scales in bounded tiles before

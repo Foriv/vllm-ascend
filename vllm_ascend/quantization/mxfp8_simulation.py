@@ -6,6 +6,8 @@
 import torch
 import torch.nn.functional as F
 
+from .hif4_bitwise import hif4_shift_amount
+
 MXFP8_GROUP_SIZE = 32
 _E8M0_BIAS = 127
 _E8M0_NAN = 255
@@ -18,9 +20,9 @@ _FP32_MANTISSA_BITS = 23
 _DECODE_TILE_ELEMENTS = 1 << 20
 
 
-def _power_of_two(exponent: torch.Tensor) -> torch.Tensor:
+def _power_of_two(exponent: torch.Tensor, shift: int | torch.Tensor = _FP32_MANTISSA_BITS) -> torch.Tensor:
     """Construct exact normal FP32 powers of two for exponents in [-126, 127]."""
-    return ((exponent + _E8M0_BIAS) << _FP32_MANTISSA_BITS).view(torch.float32)
+    return ((exponent + _E8M0_BIAS) << shift).view(torch.float32)
 
 
 def dequantize_mxfp8_weight(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -67,14 +69,20 @@ def fake_quant_mxfp8_activation(x: torch.Tensor) -> torch.Tensor:
     blocks = values.unflatten(-1, (-1, MXFP8_GROUP_SIZE))
     # Zero and subnormal block maxima both use the minimum shared exponent.
     maximum = blocks.abs().amax(dim=-1, keepdim=True)
-    max_exp = (maximum.view(torch.int32) >> _FP32_MANTISSA_BITS) - _E8M0_BIAS
+    # Capturing the scalar shift overload can retain a temporary host address.
+    # Weight loading has already warmed the worker's immutable NPU operands.
+    bits = maximum.view(torch.int32)
+    shift: int | torch.Tensor = _FP32_MANTISSA_BITS
+    if bits.device.type == "npu" and torch.npu.is_current_stream_capturing():
+        shift = hif4_shift_amount(bits, _FP32_MANTISSA_BITS)
+    max_exp = (bits >> shift) - _E8M0_BIAS
     shared = (max_exp - _E4M3_MAX_EXP).clamp_min(-_E8M0_BIAS)
-    inverse = _power_of_two(-shared)
+    inverse = _power_of_two(-shared, shift)
     # Compute spacing *after* normalization: a BF16 subnormal can be a
     # normal E4M3FN value when scaled by 2**127.
     normalized = blocks * inverse
-    exponent = ((normalized.view(torch.int32) >> _FP32_MANTISSA_BITS) & 0xFF) - _E8M0_BIAS
-    step = _power_of_two((exponent - _E4M3_MANTISSA_BITS).clamp_min(_E4M3_MIN_STEP_EXP))
+    exponent = ((normalized.view(torch.int32) >> shift) & 0xFF) - _E8M0_BIAS
+    step = _power_of_two((exponent - _E4M3_MANTISSA_BITS).clamp_min(_E4M3_MIN_STEP_EXP), shift)
     rounded = torch.round(normalized / step) * step
     restored = rounded.clamp(-_E4M3_MAX, _E4M3_MAX) / inverse
     # A nonfinite maximum invalidates its shared scale only.

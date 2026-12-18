@@ -507,10 +507,11 @@ class QuantizationSimulationConfig:
                 vc.model_config.hf_config.model_type != "kimi_k31"
                 or vc.model_config.quantization != "ascend"
                 or str(vc.model_config.dtype) != "torch.bfloat16"
-                or not vc.model_config.enforce_eager
                 or vc.parallel_config.tensor_parallel_size != 1
             ):
-                raise ValueError("MXFP8 Linear simulation requires Kimi K3.1 ModelSlim, BF16, eager, TP1")
+                raise ValueError("MXFP8 Linear simulation requires Kimi K3.1 ModelSlim, BF16, TP1")
+            if not vc.model_config.enforce_eager and not (self.hif4_weights and self.indexer_hif4):
+                raise ValueError("Kimi K3.1 A3 decode graphs require HiF4 weights and Indexer simulation")
         elif not is_950() or str(vc.model_config.dtype) != "torch.bfloat16":
             raise ValueError("HiF4 simulation currently requires Ascend 950 and model dtype bfloat16.")
         if not vc.model_config.enforce_eager:
