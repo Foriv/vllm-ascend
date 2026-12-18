@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Opt-in ModelSlim TP1 path, separate from native MXFP8 QMM/GMM schemes."""
+"""Opt-in ModelSlim simulation, separate from native MXFP8 QMM/GMM schemes."""
 
 from typing import Any
 
@@ -69,8 +69,17 @@ class SimulatedMXFP8LinearMethod(AscendLinearMethod):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ) -> None:
-        if params_dtype != torch.bfloat16 or input_size_per_partition != input_size:
-            raise ValueError("MXFP8 simulation requires BF16 and unsharded input channels")
+        if params_dtype != torch.bfloat16:
+            raise ValueError("MXFP8 simulation requires BF16")
+        # RowParallelLinear narrows both byte tensors along input_dim=1,
+        # using local K for the weight and K / 32 for its scales. Local
+        # activation rounding is equivalent only at complete group boundaries.
+        if input_size_per_partition != input_size and (
+            input_size_per_partition * 2 != input_size
+            or input_size_per_partition % MXFP8_GROUP_SIZE
+            or not callable(extra_weight_attrs.get("weight_loader"))
+        ):
+            raise ValueError("MXFP8 row sharding requires a TP2 loader and 32-aligned local input channels")
         super().create_weights(
             layer,
             input_size_per_partition,

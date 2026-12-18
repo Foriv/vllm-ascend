@@ -145,6 +145,154 @@ def test_padded_decode_tracks_changed_routes_and_preserves_weight_bits(batch, ca
         assert torch.equal(weights[used].view(torch.int16), full[expected].view(torch.int16))
 
 
+@pytest.mark.parametrize("kind", [0, 1])
+def test_both_expert_projections_reuse_scratch_across_padded_batches(simulation, monkeypatch, kind):
+    """Check full-stack vs compact weights, including a three-request tail in a four-request slot."""
+    _, pools = simulation
+    layer = _layer(256)
+    reference = {}
+    for name in ("w13_weight", "w2_weight"):
+        scale = getattr(layer, name + "_scale")
+        scale.view(torch.int32).bitwise_and_(-256).bitwise_or_(184)
+        reference[name] = dequantize_hif4_weight_stack(getattr(layer, name), scale).transpose(1, 2).contiguous()
+    scheme = schemes.AscendW4A4HiF4PseudoQuantFusedMoEMethod()
+    method = object.__new__(active.ActiveHiF4MoEMethod)
+    method.decoder = active._A3TileDecoder(torch.device("cpu"))
+    scheme._bf16_method = method
+    scheme.process_weights_after_loading(layer)
+    select = active._active_groups
+    rng = torch.Generator().manual_seed(17)
+    buffers = set()
+
+    def grouped(*, x, weight, group_list, **kwargs):
+        buffers.add(weight[0].data_ptr())
+        return [multiply(x[0], weight[0], group_list)]
+
+    def multiply(x, weight, sizes):
+        return torch.cat([a @ w for a, w in zip(x.split(sizes.tolist()), weight) if a.shape[0]])
+
+    monkeypatch.setattr(active.torch_npu, "npu_grouped_matmul", grouped, raising=False)
+    for batch, capacity in [(2, 2), (8, 8), (3, 4), (4, 4), (3, 4), (2, 2)]:
+        routes = torch.stack([torch.randperm(256, generator=rng)[:16] for _ in range(batch)])
+        sizes = torch.bincount(routes.flatten(), minlength=256)
+        padded = sizes.clone()
+        padded[-1] += (capacity - batch) * 16
+        x = torch.randn((batch * 16, 64), generator=rng).bfloat16()
+        inputs = SimpleNamespace(
+            layer=layer,
+            group_list=padded if kind else padded.cumsum(0),
+            group_list_type=kind,
+            hidden_states=torch.nn.functional.pad(x, (0, 0, 0, (capacity - batch) * 16)),
+            need_trans=False,
+        )
+
+        # Exercise the fixed-size branch on CPU without pretending to capture a device graph.
+        def fixed(groups, group_type, experts, *, decode_rows=None, limit=capacity * 16):
+            return select(groups, group_type, experts, decode_rows=limit)
+
+        monkeypatch.setattr(active, "_active_groups", fixed)
+        gate_up = method.apply_gmm1(inputs)
+        expected = multiply(x, reference["w13_weight"], sizes)
+        torch.testing.assert_close(gate_up[: len(x)], expected, rtol=0, atol=0)
+        gate, up = gate_up.chunk(2, dim=-1)
+        actual = method.apply_gmm2(inputs, torch.nn.functional.silu(gate) * up, None)
+        ref_gate, ref_up = expected.chunk(2, dim=-1)
+        down = multiply(torch.nn.functional.silu(ref_gate) * ref_up, reference["w2_weight"], sizes)
+        torch.testing.assert_close(actual[: len(x)], down, rtol=0, atol=0)
+        assert not actual[len(x) :].count_nonzero()
+    assert buffers == {pools["moe_active"].buffers[0].data_ptr()}
+
+
+def _tp2_shard(layer, rank):
+    """Keep expert IDs, splitting gate and up separately and down along its packed input."""
+    shard = SimpleNamespace(moe_config=layer.moe_config)
+    for suffix in ("weight", "weight_scale"):
+        gate, up = getattr(layer, "w13_" + suffix).chunk(2, dim=1)
+        local = torch.cat([part.chunk(2, dim=1)[rank] for part in (gate, up)], dim=1)
+        setattr(shard, "w13_" + suffix, local)
+        setattr(shard, "w2_" + suffix, getattr(layer, "w2_" + suffix).chunk(2, dim=2)[rank].contiguous())
+    return shard
+
+
+@pytest.mark.parametrize("kind", [0, 1])
+def test_tp2_fixed_decode_matches_decoded_shards_with_changing_routes(simulation, monkeypatch, kind):
+    """CPU oracle for the two local GMMs and BF16 partial sum. No HCCL or ACL capture."""
+    _, pools = simulation
+    layer = _layer(256)
+    full = {}
+    for name in ("w13_weight", "w2_weight"):
+        scale = getattr(layer, name + "_scale")
+        scale.view(torch.int32).bitwise_and_(-256).bitwise_or_(184)
+        full[name] = dequantize_hif4_weight_stack(getattr(layer, name), scale).transpose(1, 2).contiguous()
+
+    select = active._active_groups
+    rng = torch.Generator().manual_seed(512)
+    requests = []
+    for batch, capacity in ((2, 2), (3, 4), (8, 8), (4, 4), (3, 4)):
+        # Padding enters dispatch like a real row. Include overlapping routes
+        # and pad-only experts, then ignore the padding at the output.
+        routes = torch.stack([torch.randperm(256, generator=rng)[:16] for _ in range(capacity)])
+        routes[1, :] = routes[0, :]
+        order = routes.flatten().argsort()
+        sizes = torch.bincount(routes.flatten(), minlength=256)
+        hidden = torch.randn((capacity, 64), generator=rng).bfloat16()
+        # A padded token ID can still produce a nonzero activation.
+        dispatched = hidden.repeat_interleave(16, dim=0)[order]
+        requests.append((sizes, dispatched, order.argsort(), batch))
+
+    def multiply(x, weight, sizes):
+        return torch.cat([a @ w for a, w in zip(x.split(sizes.tolist()), weight, strict=True) if a.shape[0]])
+
+    def grouped(*, x, weight, group_list, **kwargs):
+        assert len(group_list) == x[0].shape[0]
+        return [multiply(x[0], weight[0], group_list)]
+
+    monkeypatch.setattr(active.torch_npu, "npu_grouped_matmul", grouped, raising=False)
+    actual = [[], []]
+    reference = [[], []]
+    for rank in range(2):
+        # Each worker has an independent workspace in production.
+        pools.clear()
+        shard = _tp2_shard(layer, rank)
+        scheme = schemes.AscendW4A4HiF4PseudoQuantFusedMoEMethod()
+        method = object.__new__(active.ActiveHiF4MoEMethod)
+        method.decoder = active._A3TileDecoder(torch.device("cpu"))
+        scheme._bf16_method = method
+        scheme.process_weights_after_loading(shard)
+        assert pools["moe_active"].capacity == (256 * 64 * 128,)
+        pointers = set()
+        for sizes, x, inverse, batch in requests:
+            rows = len(x)
+
+            def fixed(groups, group_type, experts, *, decode_rows=None, limit=rows):
+                return select(groups, group_type, experts, decode_rows=limit)
+
+            monkeypatch.setattr(active, "_active_groups", fixed)
+            inputs = SimpleNamespace(
+                layer=shard,
+                hidden_states=x,
+                need_trans=False,
+                group_list_type=kind,
+                group_list=sizes if kind else sizes.cumsum(0),
+            )
+            gate, up = method.apply_gmm1(inputs).chunk(2, dim=-1)
+            local = method.apply_gmm2(inputs, torch.nn.functional.silu(gate) * up, None)
+            pointers.add(pools["moe_active"].buffers[0].data_ptr())
+
+            # Split the full decoded projection at a different point than the packed path.
+            g, u = multiply(x, full["w13_weight"], sizes).chunk(2, dim=-1)
+            dense_mid = (torch.nn.functional.silu(g) * u).chunk(2, dim=-1)[rank]
+            expect = multiply(dense_mid, full["w2_weight"].chunk(2, dim=1)[rank], sizes)
+            torch.testing.assert_close(local, expect, rtol=0, atol=0)
+            if batch * 16 < len(x):
+                assert local[inverse][batch * 16 :].count_nonzero()
+            actual[rank].append(local[inverse][: batch * 16])
+            reference[rank].append(expect[inverse][: batch * 16])
+        assert len(pointers) == 1
+    for a, b, ref_a, ref_b in zip(*actual, *reference, strict=True):
+        torch.testing.assert_close(a + b, ref_a + ref_b, rtol=0, atol=0)
+
+
 def test_reject_unknown_grouping():
     with pytest.raises(ValueError, match="group_list_type"):
         active._active_groups(torch.ones(4), 2, 4)

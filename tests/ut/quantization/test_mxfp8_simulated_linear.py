@@ -43,6 +43,47 @@ def test_load_merged_projection_then_reuse_bf16_weight():
         assert layer.weight is weight
 
 
+@pytest.mark.parametrize("local_k,full_k,has_loader", [(48, 96, True), (32, 128, True), (64, 128, False)])
+def test_row_shard_requires_aligned_tp2_loader(local_k, full_k, has_loader):
+    method = SimulatedMXFP8LinearMethod()
+    with pytest.raises(ValueError, match="TP2 loader"):
+        method.create_weights(
+            torch.nn.Module(),
+            local_k,
+            [2],
+            full_k,
+            2,
+            torch.bfloat16,
+            weight_loader=MagicMock() if has_loader else None,
+        )
+
+
+def test_tp2_row_weight_scale_and_activation_boundaries():
+    # Different bytes per group expose a scale offset accidentally measured in channels.
+    weight = torch.tensor([[1.0, -2.0, 0.5, 4.0], [-1.0, 2.0, -0.5, 1.0]]).repeat_interleave(32, dim=1)
+    scale = torch.tensor([[126, 127, 128, 129], [130, 129, 128, 127]], dtype=torch.uint8)
+    x = torch.tensor([[1.0625, -1.1875, 1.0625, -1.1875]]).repeat_interleave(32, 1).bfloat16()
+    decoded = (weight * torch.exp2(scale.float() - 127).repeat_interleave(32, 1)).bfloat16()
+    rounded = torch.tensor([[1.0, -1.25, 1.0, -1.25]]).repeat_interleave(32, 1).bfloat16()
+    partials = []
+    for rank in range(2):
+
+        def row_loader(param, data, rank=rank):
+            assert param.input_dim == 1 and data.dtype == torch.uint8
+            size = param.shape[1]
+            param.data.copy_(data.narrow(1, rank * size, size))
+
+        method = SimulatedMXFP8LinearMethod()
+        layer = torch.nn.Module()
+        method.create_weights(layer, 64, [2], 128, 2, torch.bfloat16, weight_loader=row_loader)
+        layer.weight.weight_loader(layer.weight, weight.to(torch.float8_e4m3fn))
+        layer.weight_scale.weight_loader(layer.weight_scale, scale)
+        method.process_weights_after_loading(layer)
+        assert torch.equal(layer.weight, decoded.chunk(2, dim=1)[rank])
+        partials.append(method.apply(layer, x.chunk(2, dim=1)[rank]))
+    assert torch.equal(partials[0] + partials[1], torch.nn.functional.linear(rounded, decoded))
+
+
 def test_missing_scale_and_bad_input_rejected():
     method = SimulatedMXFP8LinearMethod()
     layer = torch.nn.Module()

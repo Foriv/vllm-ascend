@@ -87,18 +87,40 @@ experiments. All fields default to `false`.
 
 | Name | Type | Default | Behavior |
 | ---- | ---- | ------- | -------- |
-| `quantization_simulation_config.hif4_weights` | bool | `false` | Permit weight-only simulation of ModelSlim `W4A4_HIFP4` and `W4A8_HIFP4_MXFP8` checkpoints. Ascend 950 keeps packed weights resident and decodes each executing layer into reusable BF16 workspace. Use eager or `FULL_DECODE_ONLY` with compilation mode `NONE` on Ascend 950. See the A3 eager rules below. Indexer simulation can be enabled independently. Requires non-fused ND execution and BF16 MoE activations. |
+| `quantization_simulation_config.hif4_weights` | bool | `false` | Permit weight-only simulation of ModelSlim `W4A4_HIFP4` and `W4A8_HIFP4_MXFP8` checkpoints. Ascend 950 keeps packed weights resident and decodes each executing layer into reusable BF16 workspace. Use eager or `FULL_DECODE_ONLY` with compilation mode `NONE` on Ascend 950. See the A3 execution modes below. Indexer simulation can be enabled independently. Requires non-fused ND execution and BF16 MoE activations. |
 | `quantization_simulation_config.indexer_hif4` | bool | `false` | Apply a HiF4 quantize/dequantize round trip to Kimi K3.1 Indexer Q and each new K after Hadamard. Store restored K in the ordinary BF16 cache for BF16 Lightning Indexer. Requires `indexer_kv_dtype=auto`; the main KV cache remains independently configured. |
 | `quantization_simulation_config.mxfp8_linear` | bool | `false` | Experimental A3 software simulation for Kimi K3.1 ModelSlim MXFP8 Linear projections. Decode weights at load time and round activations on each call. |
 
 The A3 path requires Kimi K3.1, ModelSlim (`--quantization ascend`), BF16,
-TP1 and no LoRA. Use `--enforce-eager` for eager execution. Experimental
-batched decode graphs require all three simulation flags, compilation mode
-`NONE`, `FULL_DECODE_ONLY` and `--attention_config.indexer_kv_dtype auto`.
-For example, to capture four sizes on one A3 device, omit `--enforce-eager`
-and add the following options:
+TP1 or TP2 and no LoRA. Use `--enforce-eager` for development on A3.
+
+TP2 requires all three simulation flags, DP1, PP1 and
+expert parallelism disabled. Each row-parallel MXFP8 shard must contain
+whole groups of 32 input channels. The standard TP loader partitions
+weights and E8M0 scales along their respective input dimensions. Each
+rank decodes its own shard, rounds local activations and uses the model's
+usual TP reductions. The expert count stays unchanged on both ranks.
 
 ```shell
+--tensor-parallel-size 2 --enforce-eager \
+--attention_config.indexer_kv_dtype auto \
+--additional-config '{"weight_nz_mode":0,"quantization_simulation_config":{"mxfp8_linear":true,"hif4_weights":true,"indexer_hif4":true}}'
+```
+
+> **A3 teardown warning:** With driver 26.0.rc1.b082, CANN 9.3.0 and
+> torch-npu 2.10.0.post7, a batched graph test produced correct replay
+> outputs but stalled during process teardown. The process exited with
+> status 0 and the device reported driver alarm `8C4BA00C`. Avoid graph
+> runs on shared devices until the teardown issue is resolved. Check
+> device health after the process exits, even when all comparisons pass.
+
+Experimental TP1 and TP2 batched decode graphs require all three simulation flags, compilation mode
+`NONE`, `FULL_DECODE_ONLY` and `--attention_config.indexer_kv_dtype auto`.
+For the two-rank diagnostic, omit `--enforce-eager` and use these options
+on a dedicated test system. Validate both ranks before using this path for evaluation.
+
+```shell
+--tensor-parallel-size 2 \
 --max-num-seqs 8 \
 --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8]}' \
 --attention_config.indexer_kv_dtype auto \
@@ -119,7 +141,10 @@ local groups in eager execution, including prefill. Each captured decode
 batch instead reserves one slot per dispatched row, capped by the number
 of local experts. The graph reselects experts and group counts on device
 on every replay. For example, four requests with Top16 routing need at
-most 64 slots. Overlapping routes leave zero-count groups whose weights
+most 64 slots per rank, including a three-request batch padded to four.
+Both TP ranks keep all expert IDs. They split the intermediate channels
+of gate/up and down and use the existing TP reductions. Overlapping
+routes leave zero-count groups whose weights
 are still decoded. Larger capture sizes can therefore cost more than eager
 execution. Both BF16 grouped matmuls reuse the same workspace sized for
 the larger projection across all local experts.

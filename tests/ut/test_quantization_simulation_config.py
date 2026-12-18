@@ -47,7 +47,7 @@ def test_mxfp8_linear_is_opt_in_k31_a3(monkeypatch, hif4):
         (runtime.model_config, "dtype", torch.float16),
         (runtime.model_config.hf_config, "model_type", "other"),
         (runtime.model_config, "quantization", "compressed-tensors"),
-        (runtime.parallel_config, "tensor_parallel_size", 2),
+        (runtime.parallel_config, "tensor_parallel_size", 4),
     ):
         with monkeypatch.context() as patch:
             patch.setattr(obj, field, invalid)
@@ -60,6 +60,39 @@ def test_mxfp8_linear_is_opt_in_k31_a3(monkeypatch, hif4):
         combined.validate_runtime(runtime)
 
 
+@pytest.mark.parametrize("eager", [True, False])
+def test_a3_tp2_requires_full_simulation_and_single_replica(monkeypatch, eager):
+    monkeypatch.setattr(
+        ascend_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    runtime = _runtime()
+    runtime.model_config.quantization = "ascend"
+    runtime.model_config.enforce_eager = eager
+    runtime.compilation_config = SimpleNamespace(
+        mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
+    )
+    pc = runtime.parallel_config
+    pc.tensor_parallel_size = 2
+    pc.enable_expert_parallel = False
+    pc.data_parallel_size = pc.pipeline_parallel_size = 1
+    options = QuantizationSimulationConfig(mxfp8_linear=True, hif4_weights=True, indexer_hif4=True)
+    options.validate_runtime(runtime)
+    for weights, indexer in ((False, False), (False, True), (True, False)):
+        with pytest.raises(ValueError, match="A3 TP2"):
+            QuantizationSimulationConfig(
+                mxfp8_linear=True, hif4_weights=weights, indexer_hif4=indexer
+            ).validate_runtime(runtime)
+    for obj, field, value in (
+        (pc, "enable_expert_parallel", True),
+        (pc, "data_parallel_size", 2),
+        (pc, "pipeline_parallel_size", 2),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, field, value)
+            with pytest.raises(ValueError, match="A3 TP2"):
+                options.validate_runtime(runtime)
+
+
 def test_simulation_defaults_do_not_constrain_existing_runtime():
     QuantizationSimulationConfig().validate_runtime(SimpleNamespace())
     # Layerwise reuse is the HiF4 weight implementation, not another mode.
@@ -68,14 +101,18 @@ def test_simulation_defaults_do_not_constrain_existing_runtime():
 
 
 @pytest.mark.parametrize("sizes", [[1, 2, 4, 8], [2, 4, 8, 16, 32]])
-def test_a3_batched_decode_graph_requires_full_simulation(monkeypatch, sizes):
+@pytest.mark.parametrize("tp", [1, 2])
+def test_a3_batched_decode_graph_requires_full_simulation(monkeypatch, sizes, tp):
     monkeypatch.setattr(
         ascend_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
     )
     runtime = _runtime()
     runtime.model_config.quantization = "ascend"
     runtime.model_config.enforce_eager = False
-    runtime.parallel_config.tensor_parallel_size = 1
+    pc = runtime.parallel_config
+    pc.tensor_parallel_size = tp
+    pc.enable_expert_parallel = False
+    pc.data_parallel_size = pc.pipeline_parallel_size = 1
     runtime.scheduler_config = SimpleNamespace(max_num_seqs=max(sizes))
     runtime.compilation_config = SimpleNamespace(
         mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, cudagraph_capture_sizes=sizes
@@ -83,7 +120,7 @@ def test_a3_batched_decode_graph_requires_full_simulation(monkeypatch, sizes):
     options = QuantizationSimulationConfig(mxfp8_linear=True, hif4_weights=True, indexer_hif4=True)
     options.validate_runtime(runtime)
     for weights, indexer in [(False, True), (True, False), (False, False)]:
-        with pytest.raises(ValueError, match="A3 decode graphs"):
+        with pytest.raises(ValueError, match="A3 decode graphs|A3 TP2"):
             QuantizationSimulationConfig(
                 mxfp8_linear=True, hif4_weights=weights, indexer_hif4=indexer
             ).validate_runtime(runtime)
@@ -93,7 +130,7 @@ def test_a3_batched_decode_graph_requires_full_simulation(monkeypatch, sizes):
     ):
         with monkeypatch.context() as patch:
             patch.setattr(obj, field, invalid)
-            with pytest.raises(ValueError, match="A3 decode graphs|FULL_DECODE_ONLY"):
+            with pytest.raises(ValueError, match="FULL_DECODE_ONLY"):
                 options.validate_runtime(runtime)
 
 
