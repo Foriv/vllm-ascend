@@ -17,6 +17,45 @@ from tests.ut.base import TestBase
 from vllm_ascend.utils import vllm_version_is
 
 
+@pytest.mark.parametrize(
+    "pp,mxfp8,kinds,skip",
+    [
+        (4, True, ("kda",), True),
+        (4, True, ("mla",), False),
+        (4, True, ("kda", "mla"), False),
+        (4, False, ("kda",), False),
+        (1, True, ("kda",), False),
+    ],
+)
+def test_a3_pp4_local_kda_budget(pp, mxfp8, kinds, skip):
+    from vllm_ascend.ascend_config import QuantizationSimulationConfig
+    from vllm_ascend.worker.worker import NPUWorker
+
+    vc = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=16, pipeline_parallel_size=pp),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="kimi_k31"),
+            hf_text_config=SimpleNamespace(num_hidden_layers=4, num_experts=256),
+        ),
+        attention_config=SimpleNamespace(hisparse_config=None),
+    )
+    sim = QuantizationSimulationConfig(mxfp8_linear=mxfp8, hif4_weights=True, indexer_hif4=True)
+    specs = {k: MagicMock(spec=MambaSpec) if k == "kda" else object() for k in kinds}
+    worker = SimpleNamespace(vllm_config=vc, get_kv_cache_spec=lambda: specs)
+    with (
+        patch(
+            "vllm_ascend.worker.worker.get_ascend_config",
+            return_value=SimpleNamespace(quantization_simulation_config=sim),
+        ),
+        patch("vllm_ascend.worker.worker.get_kv_cache_groups", return_value=[]) as groups,
+    ):
+        assert NPUWorker._scale_kv_cache_memory_for_multi_group(worker, 12345) == 12345
+        if skip:
+            groups.assert_not_called()
+        else:
+            groups.assert_called_once_with(vc, specs)
+
+
 @pytest.mark.parametrize("enforce_eager", [False, True])
 def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
     from vllm_ascend.worker.worker import NPUWorker

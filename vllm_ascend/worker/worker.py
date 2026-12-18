@@ -857,6 +857,14 @@ class NPUWorker(GPUWorker):
         kv_cache_spec = self.get_kv_cache_spec()
         if not isinstance(kv_cache_spec, dict):
             return available_memory
+        # A single KDA layer needs no multi-group scaling. The paired MLA/Indexer
+        # specs live on the last PP stage and are checked by the global planner.
+        if (
+            len(kv_cache_spec) == 1
+            and isinstance(next(iter(kv_cache_spec.values())), MambaSpec)
+            and get_ascend_config().quantization_simulation_config.is_a3_e256_pipeline(self.vllm_config)
+        ):
+            return available_memory
         kv_cache_groups = get_kv_cache_groups(self.vllm_config, kv_cache_spec)
         if not kv_cache_groups:
             return available_memory

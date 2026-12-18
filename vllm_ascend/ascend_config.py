@@ -497,6 +497,17 @@ class QuantizationSimulationConfig:
     indexer_hif4: bool = False
     mxfp8_linear: bool = False
 
+    def is_a3_e256_pipeline(self, vc: VllmConfig) -> bool:
+        pc = vc.parallel_config
+        return (
+            self.mxfp8_linear
+            and pc.tensor_parallel_size == 16
+            and pc.pipeline_parallel_size == 4
+            and vc.model_config.hf_config.model_type == "kimi_k31"
+            and vc.model_config.hf_text_config.num_hidden_layers == 4
+            and vc.model_config.hf_text_config.num_experts == 256
+        )
+
     def validate_runtime(self, vc: VllmConfig) -> None:
         if not (self.hif4_weights or self.indexer_hif4 or self.mxfp8_linear):
             return
@@ -516,10 +527,11 @@ class QuantizationSimulationConfig:
                 not (self.hif4_weights and self.indexer_hif4)
                 or pc.enable_expert_parallel
                 or pc.data_parallel_size != 1
-                or pc.pipeline_parallel_size != 1
+                or (pc.pipeline_parallel_size != 1 and not self.is_a3_e256_pipeline(vc))
             ):
                 raise ValueError(
-                    f"Kimi K3.1 A3 TP{pc.tensor_parallel_size} requires HiF4 weights and Indexer, DP1, PP1 and no EP"
+                    f"Kimi K3.1 A3 TP{pc.tensor_parallel_size} requires HiF4 weights and Indexer, DP1 and no EP. "
+                    "Use PP1 or TP16 PP4 with four layers and 256 experts."
                 )
             if pc.tensor_parallel_size == 16 and not vc.model_config.enforce_eager:
                 raise ValueError("Kimi K3.1 A3 TP16 simulation requires --enforce-eager")

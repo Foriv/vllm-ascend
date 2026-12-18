@@ -7,6 +7,7 @@ Run 'eager' and 'graph' in separate processes with the same ModelSlim checkpoint
 and a JSON array of eight distinct, already templated prompt token ID lists.
 Pass --tp 2 to each run for two spawned workers with the in-process engine.
 Use --tp 16 with eager only for the four-layer E256 checkpoint on one host.
+Use 'pp4' on four dedicated A3 hosts for a TP16 x PP4 eager smoke test.
 'compare' runs offline. It checks actual V2 batch ordering before attributing
 differences to a stage. Time complete, untraced generate calls separately.
 Communication counts cover Python TP communicator calls in traced steps.
@@ -129,29 +130,40 @@ def _rank_trace(worker, action, prompts=None):
     return group.rank_in_group
 
 
-def _tp16_layout(model):
+def _tp16_layout(model, stage=None):
     """Read shapes on each worker before generation. Do not copy parameter data over RPC."""
     from vllm.distributed import get_tp_group
 
     layers = model.language_model.model.layers
-    layout = {"layers": len(layers), "dense_down": list(layers[0].mlp.down_proj.weight.shape)}
+    layout = {"layers": len(layers)}
+    if stage in (None, 0):
+        layout["dense_down"] = list(layers[0].mlp.down_proj.weight.shape)
     for i in (1, 2, 3):
+        if stage not in (None, i):
+            continue
         moe = layers[i].block_sparse_moe
         routed = moe.experts.routed_experts
         for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
             layout[f"{i}.{name}"] = list(getattr(routed, name).shape)
         layout[f"{i}.shared_down"] = list(moe.shared_experts.down_proj.weight.shape)
-    attn = layers[3].self_attn
-    layout["indexer_wq_b"] = list(attn.indexer.wq_b.weight.shape)
-    layout["indexer_hif4"] = any(getattr(m, "simulate_hif4", False) is True for m in attn.modules())
+    if stage in (None, 3):
+        attn = layers[3].self_attn
+        layout["indexer_wq_b"] = list(attn.indexer.wq_b.weight.shape)
+        layout["indexer_hif4"] = any(getattr(m, "simulate_hif4", False) is True for m in attn.modules())
     return {"rank": get_tp_group().rank_in_group, "layout": layout}
 
 
-def _validate_tp16_layout(records):
+def _validate_tp16_layout(records, stage=None):
     if sorted(r["rank"] for r in records) != list(range(16)):
         raise ValueError("Missing TP16 worker layout")
-    expected = {"layers": 4, "dense_down": [7168, 2112], "indexer_wq_b": [4096, 1536], "indexer_hif4": True}
+    expected = {"layers": 4}
+    if stage in (None, 0):
+        expected["dense_down"] = [7168, 2112]
+    if stage in (None, 3):
+        expected.update(indexer_wq_b=[4096, 1536], indexer_hif4=True)
     for i in (1, 2, 3):
+        if stage not in (None, i):
+            continue
         expected[f"{i}.w13_weight"] = [256, 384, 1792]
         expected[f"{i}.w13_weight_scale"] = [256, 384, 56]
         expected[f"{i}.w2_weight"] = [256, 3584, 96]
@@ -162,6 +174,52 @@ def _validate_tp16_layout(records):
             actual = record["layout"].get(name)
             if actual != shape:
                 raise ValueError(f"TP16 rank {record['rank']} {name}: expected {shape}, got {actual}")
+
+
+def _pp4_layout(model):
+    import torch
+    from vllm.distributed import get_pp_group, get_tp_group
+
+    import vllm_ascend
+
+    tp, pp = get_tp_group(), get_pp_group()
+    text = model.language_model.model
+    stage = pp.rank_in_group
+    return dict(
+        **_tp16_layout(model, stage),
+        stage=stage,
+        span=[text.start_layer, text.end_layer],
+        global_rank=torch.distributed.get_rank(),
+        host=os.environ["VLLM_HOST_IP"],
+        device=torch.npu.current_device(),
+        pid=os.getpid(),
+        source=vllm_ascend.__file__,
+        sizes=[tp.world_size, pp.world_size],
+        backends=[str(torch.distributed.get_backend(g.device_group)) for g in (tp, pp)],
+    )
+
+
+def _validate_pp4_layout(records):
+    if sorted(r["global_rank"] for r in records) != list(range(64)):
+        raise ValueError("Expected all 64 global ranks")
+    hosts = set()
+    for stage in range(4):
+        workers = [r for r in records if r["stage"] == stage]
+        _validate_tp16_layout(workers, stage)
+        host = workers[0]["host"]
+        if not host or host in hosts or any(w["host"] != host for w in workers):
+            raise ValueError("Expected one distinct host per stage")
+        hosts.add(host)
+        if sorted(w["device"] for w in workers) != list(range(16)) or len({w["pid"] for w in workers}) != 16:
+            raise ValueError("Expected 16 distinct worker devices and processes per host")
+        for worker in workers:
+            if (
+                worker["span"] != [stage, stage + 1]
+                or worker["global_rank"] != stage * 16 + worker["rank"]
+                or worker["sizes"] != [16, 4]
+                or worker["backends"] != ["hccl", "hccl"]
+            ):
+                raise ValueError(f"Invalid TP16 PP4 placement or communication for rank {worker['global_rank']}")
 
 
 def _rank_snapshot(worker):
@@ -216,22 +274,27 @@ def _trace_batches(llm, prompts, tp):
         llm.collective_rpc(_rank_trace, args=("stop",))
 
 
+def _generate_batch(llm, prompts, sampling, order):
+    responses = llm.generate([dict(prompt_token_ids=prompts[i]) for i in order], sampling, use_tqdm=False)
+    outputs = []
+    for i, response in zip(order, responses, strict=True):
+        if list(response.prompt_token_ids) != prompts[i]:
+            raise ValueError("The model received different prompt IDs")
+        (choice,) = response.outputs
+        outputs.append(
+            dict(
+                ids=list(choice.token_ids),
+                top=[{str(t): item.logprob for t, item in group.items()} for group in choice.logprobs],
+            )
+        )
+    return outputs
+
+
 def _generate(llm, prompts, sampling, tp=1):
     rows = []
     with _trace_batches(llm, prompts, tp) as read_steps:
         for order in _cases():
-            responses = llm.generate([dict(prompt_token_ids=prompts[i]) for i in order], sampling, use_tqdm=False)
-            outputs = []
-            for i, response in zip(order, responses, strict=True):
-                if list(response.prompt_token_ids) != prompts[i]:
-                    raise ValueError("The model received different prompt IDs")
-                (choice,) = response.outputs
-                outputs.append(
-                    dict(
-                        ids=list(choice.token_ids),
-                        top=[{str(t): item.logprob for t, item in group.items()} for group in choice.logprobs],
-                    )
-                )
+            outputs = _generate_batch(llm, prompts, sampling, order)
             rows.append(dict(order=order, outputs=outputs, **read_steps()))
     return rows
 
@@ -448,12 +511,16 @@ def _validate(run, mode):
                 calls = step["python_all_reduce"]
                 if type(calls) is not int or calls < 0 or (not step["graph"] and not calls):
                     raise ValueError("Missing TP all-reduce in a non-replayed step")
-        for out in row["outputs"]:
-            if len(out["ids"]) != _OUTPUT or len(out["top"]) != _OUTPUT:
-                raise ValueError("Incomplete token or logprob data")
-            for token, top in zip(out["ids"], out["top"], strict=True):
-                if len(top) < _TOP or str(token) not in top or not all(map(math.isfinite, top.values())):
-                    raise ValueError("Invalid candidate logprobs")
+        _validate_outputs(row["outputs"])
+
+
+def _validate_outputs(outputs):
+    for out in outputs:
+        if len(out["ids"]) != _OUTPUT or len(out["top"]) != _OUTPUT:
+            raise ValueError("Incomplete token or logprob data")
+        for token, top in zip(out["ids"], out["top"], strict=True):
+            if len(top) < _TOP or str(token) not in top or not all(map(math.isfinite, top.values())):
+                raise ValueError("Invalid candidate logprobs")
 
 
 def _differences(a, b, label):
@@ -549,6 +616,69 @@ def _report(eager, graph):
     )
 
 
+def _pp4_options(args):
+    settings = _options(args.model, 16)
+    settings["engine"].update(
+        pipeline_parallel_size=4,
+        nnodes=4,
+        node_rank=args.node_rank,
+        master_addr=args.master_addr,
+        master_port=args.master_port,
+        enforce_eager=True,
+    )
+    return settings
+
+
+def _run_pp4(args):
+    import torch
+    import torch_npu  # noqa: F401
+    from vllm import LLM, SamplingParams, envs
+
+    if envs.VLLM_ENABLE_V1_MULTIPROCESSING or envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn":
+        raise RuntimeError("Use the in-process engine with spawned TP workers")
+    if torch.npu.device_count() != 16 or not os.environ.get("VLLM_HOST_IP"):
+        raise RuntimeError("Each stage requires 16 dedicated devices and VLLM_HOST_IP")
+    if os.environ.get("VLLM_PP_LAYER_PARTITION", "1,1,1,1") != "1,1,1,1":
+        raise RuntimeError("Expected one layer per stage")
+    if not (0 < args.master_port <= 65535) or not args.master_addr:
+        raise ValueError("Invalid master address or port")
+    prompts = json.loads(args.inputs.read_bytes())
+    _check_prompts(prompts)
+    settings = _pp4_options(args)
+    if args.node_rank:
+        # Match the MP headless worker path used by vLLM serve. Only node zero
+        # owns the scheduler, calls generate and writes results.
+        from vllm.engine.arg_utils import EngineArgs
+        from vllm.usage.usage_lib import UsageContext
+        from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+        config = EngineArgs(**settings["engine"]).create_engine_config(
+            usage_context=UsageContext.LLM_CLASS, headless=True
+        )
+        executor = MultiprocExecutor(config, monitor_workers=False)
+        executor.start_worker_monitor(inline=True)
+        return
+
+    if args.output is None or args.output.exists():
+        raise ValueError("Node zero requires a fresh output path")
+    sampling = SamplingParams(**settings["sampling"])
+    llm = LLM(**settings["engine"])
+    rows = []
+    try:
+        layouts = sorted(llm.apply_model(_pp4_layout), key=lambda r: r["global_rank"])
+        _validate_pp4_layout(layouts)
+        for batch in _BATCHES:
+            order = list(range(batch))
+            outputs = _generate_batch(llm, prompts, sampling, order)
+            _validate_outputs(outputs)
+            rows.append(dict(order=order, outputs=outputs))
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+    report = dict(mode="pp4", options=_pp4_options(args), prompts=prompts, layouts=layouts, rows=rows)
+    with args.output.open("x", encoding="utf-8") as f:
+        json.dump(report, f, allow_nan=False)
+
+
 def _parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
@@ -558,6 +688,13 @@ def _parse_args(argv=None):
         run.add_argument("inputs", type=Path)
         run.add_argument("output", type=Path)
         run.add_argument("--tp", type=int, choices=_EAGER_TP if name == "eager" else _GRAPH_TP, default=1)
+    multi = commands.add_parser("pp4")
+    multi.add_argument("model")
+    multi.add_argument("inputs", type=Path)
+    multi.add_argument("--output", type=Path, help="Result JSON on node zero")
+    multi.add_argument("--node-rank", type=int, choices=range(4), required=True)
+    multi.add_argument("--master-addr", required=True)
+    multi.add_argument("--master-port", type=int, required=True)
     check = commands.add_parser("compare")
     check.add_argument("eager", type=Path)
     check.add_argument("graph", type=Path)
@@ -566,6 +703,9 @@ def _parse_args(argv=None):
 
 def main():
     args = _parse_args()
+    if args.mode == "pp4":
+        _run_pp4(args)
+        return 0
     if args.mode == "compare":
         report = _report(json.loads(args.eager.read_bytes()), json.loads(args.graph.read_bytes()))
         print(json.dumps(report, allow_nan=False))

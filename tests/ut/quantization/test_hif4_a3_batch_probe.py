@@ -450,3 +450,85 @@ def test_tp16_eager_traces_all_workers_and_rejects_graph(monkeypatch, tmp_path):
 
 def _apply_tp16_model(worker, fn):
     return fn(_tp16_e256_model())
+
+
+def _pp4_args(tmp_path, rank):
+    inputs = tmp_path / "prompts.json"
+    inputs.write_text(json.dumps([[i, i + 1] for i in range(8)]))
+    args = ["pp4", "/model", str(inputs), "--master-addr", "node0", "--master-port", "29501", "--node-rank", str(rank)]
+    if not rank:
+        args.extend(["--output", str(tmp_path / "result.json")])
+    return probe._parse_args(args)
+
+
+def test_a3_pp4_eager_head(monkeypatch, tmp_path):
+    engine = _mock_tp(monkeypatch, "eager", tp=16)
+    dist = sys.modules["vllm.distributed"]
+    probe.os.environ = {"VLLM_HOST_IP": "node0"}
+
+    def apply_model(fn):
+        records = []
+        for stage in range(4):
+            probe.os.environ["VLLM_HOST_IP"] = f"node{stage}"
+            dist.get_pp_group = lambda s=stage: SimpleNamespace(rank_in_group=s, world_size=4, device_group=object())
+            sys.modules["torch"].distributed.get_rank = lambda s=stage: 16 * s + engine.rank()
+            model = _tp16_e256_model()
+            text = model.language_model.model
+            text.start_layer, text.end_layer = stage, stage + 1
+            text.layers = [v if i == stage else None for i, v in enumerate(text.layers)]
+            for worker in engine.workers:
+                engine.current = worker
+                records.append(fn(model))
+        engine.current = None
+        return records
+
+    engine.apply_model = apply_model
+    args = _pp4_args(tmp_path, 0)
+    probe._run_pp4(args)
+    run = json.loads(args.output.read_bytes())
+    options = run["options"]["engine"]
+    assert options["enforce_eager"] and options["nnodes"] == options["pipeline_parallel_size"] == 4
+    assert options["tensor_parallel_size"] == 16 and options["data_parallel_size"] == 1
+    assert [len(row["outputs"]) for row in run["rows"]] == [2, 3, 4, 8]
+    assert engine.events[-1] == "shutdown"
+    records = run["layouts"]
+    assert [r["global_rank"] for r in records] == list(range(64))
+    with pytest.raises(ValueError, match="64 global"):
+        probe._validate_pp4_layout(records[:-1])
+    for field, bad in (
+        ("host", "node0"),
+        ("span", [0, 4]),
+        ("sizes", [16, 1]),
+        ("backends", ["hccl", "gloo"]),
+        ("device", 0),
+        ("pid", records[48]["pid"]),
+        ("layout", {}),
+    ):
+        with pytest.raises(ValueError):
+            probe._validate_pp4_layout([*records[:-1], {**records[-1], field: bad}])
+
+
+@pytest.mark.parametrize("rank", [1, 2, 3])
+def test_a3_pp4_follower_has_no_scheduler(monkeypatch, tmp_path, rank):
+    engine = _mock_tp(monkeypatch, "eager", tp=16)
+    probe.os.environ = {"VLLM_HOST_IP": f"node{rank}"}
+    calls = []
+
+    def construct(**settings):
+        calls.append(settings)
+        return SimpleNamespace(create_engine_config=lambda **config: config)
+
+    def executor(config, monitor_workers):
+        assert config == {"usage_context": "offline", "headless": True} and monitor_workers is False
+        return SimpleNamespace(start_worker_monitor=lambda inline: calls.append(inline))
+
+    monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils", SimpleNamespace(EngineArgs=construct))
+    monkeypatch.setitem(
+        sys.modules, "vllm.usage.usage_lib", SimpleNamespace(UsageContext=SimpleNamespace(LLM_CLASS="offline"))
+    )
+    monkeypatch.setitem(sys.modules, "vllm.v1.executor.multiproc_executor", SimpleNamespace(MultiprocExecutor=executor))
+    args = _pp4_args(tmp_path, rank)
+    probe._run_pp4(args)
+    settings = probe._pp4_options(_pp4_args(tmp_path, 0))["engine"]
+    assert calls == [{**settings, "node_rank": rank}, True]
+    assert not engine.events and not (tmp_path / "result.json").exists()

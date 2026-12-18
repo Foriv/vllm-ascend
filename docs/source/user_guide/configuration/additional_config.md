@@ -94,8 +94,10 @@ experiments. All fields default to `false`.
 The A3 path requires Kimi K3.1, ModelSlim (`--quantization ascend`), BF16,
 TP1, TP2 or TP16 and no LoRA. Experimental TP16 requires `--enforce-eager`.
 
-TP2 and TP16 require all three simulation flags, DP1, PP1 and
-expert parallelism disabled. Each row-parallel MXFP8 shard must contain
+TP2 and TP16 require all three simulation flags, DP1 and expert
+parallelism disabled. Use PP1 by default. An experimental TP16 PP4
+configuration is limited to the four-layer, 256-expert checkpoint.
+Each row-parallel MXFP8 shard must contain
 whole groups of 32 input channels. The standard TP loader partitions
 weights and E8M0 scales along their respective input dimensions. Each
 rank decodes its own shard, rounds local activations and uses the model's
@@ -108,6 +110,17 @@ The four-layer E256 diagnostic in `tests/e2e/quantization/hif4_a3_batch_probe.py
 accepts `eager MODEL PROMPTS OUTPUT --tp 16`. On a dedicated host it checks
 the loaded shapes on every worker before generating, then validates HCCL
 and per-rank traces. TP16 device execution still needs validation.
+
+For the four-host smoke test, run the same probe on each dedicated host
+with `pp4 MODEL PROMPTS --node-rank R --master-addr HEAD_IP --master-port PORT`.
+Use ranks 0 through 3, add `--output RESULT.json` on rank 0 and use the
+same checkpoint, prompt file and code on all four hosts. Set
+`VLLM_ENABLE_V1_MULTIPROCESSING=0`, `VLLM_WORKER_MULTIPROC_METHOD=spawn`,
+`VLLM_USE_V2_MODEL_RUNNER=1`, `VLLM_PP_LAYER_PARTITION=1,1,1,1` and
+each host's own `VLLM_HOST_IP`. Each stage needs 16 dedicated A3 devices.
+The head checks all 64 ranks, HCCL groups and stage-local weight shapes
+before checking eight output tokens per prompt at batch sizes 2, 3, 4 and 8.
+This diagnostic still needs four-host device validation.
 
 ```shell
 --tensor-parallel-size 2 --enforce-eager \

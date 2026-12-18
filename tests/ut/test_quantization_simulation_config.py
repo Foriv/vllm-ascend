@@ -93,6 +93,41 @@ def test_a3_tp_requires_full_simulation_and_single_replica(monkeypatch, tp, eage
                 options.validate_runtime(runtime)
 
 
+def test_a3_pp4_requires_tp16_four_layer_e256_eager(monkeypatch):
+    monkeypatch.setattr(
+        ascend_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    runtime = _runtime()
+    model = runtime.model_config
+    model.quantization = "ascend"
+    model.hf_text_config = SimpleNamespace(num_hidden_layers=4, num_experts=256)
+    pc = runtime.parallel_config
+    pc.tensor_parallel_size = 16
+    pc.pipeline_parallel_size = 4
+    pc.data_parallel_size = 1
+    pc.enable_expert_parallel = False
+    options = QuantizationSimulationConfig(mxfp8_linear=True, hif4_weights=True, indexer_hif4=True)
+    options.validate_runtime(runtime)
+    for obj, field, value in (
+        (pc, "tensor_parallel_size", 2),
+        (pc, "pipeline_parallel_size", 2),
+        (pc, "enable_expert_parallel", True),
+        (pc, "data_parallel_size", 2),
+        (model, "enforce_eager", False),
+        (model.hf_text_config, "num_hidden_layers", 93),
+        (model.hf_text_config, "num_experts", 896),
+    ):
+        with monkeypatch.context() as change:
+            change.setattr(obj, field, value)
+            with pytest.raises(ValueError, match="A3 TP"):
+                options.validate_runtime(runtime)
+    for weights, indexer in ((False, True), (True, False)):
+        with pytest.raises(ValueError, match="A3 TP16"):
+            QuantizationSimulationConfig(
+                mxfp8_linear=True, hif4_weights=weights, indexer_hif4=indexer
+            ).validate_runtime(runtime)
+
+
 @pytest.mark.parametrize("tp", [4, 8, 16, 32, 64])
 def test_a3_tp16_only_extends_eager(monkeypatch, tp):
     monkeypatch.setattr(
