@@ -214,19 +214,19 @@ class _Descriptor(NamedTuple):
     num_tokens: int
 
 
-class _TP2Engine:
+class _TPEngine:
     """Simulate worker-local objects. Only the RPC and its results cross the wire."""
 
-    def __init__(self, mode):
+    def __init__(self, mode, tp):
         self.graph = mode == "graph"
         self.workers = []
         self.current = None
         self.events = []
         self.llm_engine = SimpleNamespace(engine_core=SimpleNamespace(shutdown=lambda: self.events.append("shutdown")))
-        for rank in (1, 0):  # The RPC result order need not be rank order.
+        for rank in reversed(range(tp)):  # The RPC result order need not be rank order.
             group = SimpleNamespace(
                 rank_in_group=rank,
-                world_size=2,
+                world_size=tp,
                 device_group=object(),
                 device_communicator=SimpleNamespace(all_reduce=lambda x: x),
             )
@@ -242,11 +242,14 @@ class _TP2Engine:
         assert self.current is not None, "Driver must not touch worker devices"
         return self.current.group.rank_in_group
 
+    def apply_model(self, fn):
+        return self.collective_rpc(_apply_tp16_model, args=(fn,))
+
     def collective_rpc(self, method, args=()):
         method, args = pickle.loads(pickle.dumps((method, args)))
         if method == "synchronize_device":
             self.events.append("sync")
-            return [None, None]
+            return [None] * len(self.workers)
         records = []
         try:
             for worker in self.workers:
@@ -260,7 +263,7 @@ class _TP2Engine:
         requests = [SimpleNamespace(req_id=str(i), **p) for i, p in enumerate(inputs)]
         batch = len(requests)
         traced = [hasattr(w.model_runner, "_hif4_batch_trace") for w in self.workers]
-        assert traced[0] == traced[1]
+        assert len(set(traced)) == 1
         self.events.append("trace" if traced[0] else "timed")
         for worker in self.workers:
             runner = worker.model_runner
@@ -283,10 +286,10 @@ class _TP2Engine:
         return [SimpleNamespace(prompt_token_ids=r.prompt_token_ids, outputs=[choice]) for r in requests]
 
 
-def _mock_tp2(monkeypatch, mode):
-    engine = _TP2Engine(mode)
+def _mock_tp(monkeypatch, mode, tp=2):
+    engine = _TPEngine(mode, tp)
     npu = SimpleNamespace(
-        device_count=lambda: 2,
+        device_count=lambda: tp,
         current_device=engine.rank,
         synchronize=lambda: engine.events.append(("sync", engine.rank())),
         max_memory_allocated=lambda: 100 + engine.rank(),
@@ -309,7 +312,7 @@ def _mock_tp2(monkeypatch, mode):
 def tp2_runs(tmp_path, monkeypatch):
     results = []
     for mode in ("eager", "graph"):
-        engine = _mock_tp2(monkeypatch, mode)
+        engine = _mock_tp(monkeypatch, mode)
         prompts = [[i] * (i + 2) for i in range(8)]
         output = tmp_path / f"{mode}.json"
         probe._run(mode, "/model", prompts, output, tp=2)
@@ -382,7 +385,7 @@ def test_tp2_both_workers_must_supply_matching_evidence(tp2_runs, damage):
 
 
 def test_tp2_restore_both_workers_after_missing_graph(monkeypatch):
-    engine = _mock_tp2(monkeypatch, "graph")
+    engine = _mock_tp(monkeypatch, "graph")
     worker = engine.workers[-1]
     worker.model_runner.cudagraph_manager.graphs.clear()
     originals = [w.group.device_communicator.all_reduce for w in engine.workers]
@@ -398,3 +401,52 @@ def test_tp2_is_opt_in():
     assert probe._parse_args([*args, "--tp", "2"]).tp == 2
     with pytest.raises(SystemExit):
         probe._parse_args([*args, "--tp", "4"])
+
+
+def _tp16_e256_model():
+    ns = SimpleNamespace
+    routed = ns(
+        w13_weight=ns(shape=(256, 384, 1792)),
+        w13_weight_scale=ns(shape=(256, 384, 56)),
+        w2_weight=ns(shape=(256, 3584, 96)),
+        w2_weight_scale=ns(shape=(256, 3584, 3)),
+    )
+    shared = ns(down_proj=ns(weight=ns(shape=(7168, 384))))
+    moe = ns(experts=ns(routed_experts=routed), shared_experts=shared)
+    layers = [ns(mlp=ns(down_proj=ns(weight=ns(shape=(7168, 2112)))))]
+    layers.extend(ns(block_sparse_moe=moe) for _ in range(3))
+    indexer = ns(wq_b=ns(weight=ns(shape=(4096, 1536))))
+    layers[3].self_attn = ns(indexer=indexer, modules=lambda: [ns(simulate_hif4=True)])
+    return ns(language_model=ns(model=ns(layers=layers)))
+
+
+def test_tp16_eager_traces_all_workers_and_rejects_graph(monkeypatch, tmp_path):
+    args = ["/model", "prompts.json", "run.json", "--tp", "16"]
+    assert probe._parse_args(["eager", *args]).tp == 16
+    with pytest.raises(SystemExit):
+        probe._parse_args(["graph", *args])
+    with pytest.raises(ValueError, match="Unsupported graph"):
+        probe._execution("graph", 16)
+    engine = _mock_tp(monkeypatch, "eager", tp=16)
+    out = tmp_path / "tp16.json"
+    probe._run("eager", "/model", [[i, i + 1] for i in range(8)], out, tp=16)
+    run = json.loads(out.read_bytes())
+    assert run["shutdown_returned"] and run["execution"] == {"enforce_eager": True}
+    assert [r["rank"] for r in run["ranks"]] == list(range(16))
+    assert all(("release", r) in engine.events for r in range(16))
+    assert all(r["python_all_reduce_decode"] == 84 for r in probe._rank_summary(run))
+    run["layouts"][-1]["layout"]["2.w2_weight_scale"][-1] = 24
+    with pytest.raises(ValueError, match="rank 15 2.w2_weight_scale"):
+        probe._validate(run, "eager")
+    run["layouts"][-1]["layout"]["2.w2_weight_scale"][-1] = 3
+    run["ranks"][-1]["backend"] = "gloo"
+    with pytest.raises(ValueError, match="communication"):
+        probe._validate(run, "eager")
+    run["ranks"][-1]["backend"] = "hccl"
+    run["rows"][-1]["rank_steps"].pop()
+    with pytest.raises(ValueError, match="rank traces"):
+        probe._validate(run, "eager")
+
+
+def _apply_tp16_model(worker, fn):
+    return fn(_tp16_e256_model())

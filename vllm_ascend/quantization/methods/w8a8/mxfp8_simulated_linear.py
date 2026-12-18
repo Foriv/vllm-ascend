@@ -74,12 +74,20 @@ class SimulatedMXFP8LinearMethod(AscendLinearMethod):
         # RowParallelLinear narrows both byte tensors along input_dim=1,
         # using local K for the weight and K / 32 for its scales. Local
         # activation rounding is equivalent only at complete group boundaries.
-        if input_size_per_partition != input_size and (
-            input_size_per_partition * 2 != input_size
-            or input_size_per_partition % MXFP8_GROUP_SIZE
-            or not callable(extra_weight_attrs.get("weight_loader"))
-        ):
-            raise ValueError("MXFP8 row sharding requires a TP2 loader and 32-aligned local input channels")
+        if input_size_per_partition != input_size:
+            # Use the group that owns this projection. Replicated and column
+            # projections keep the full input even when the model uses TP.
+            tp_size = getattr(layer, "tp_size", 1)
+            if (
+                input_size_per_partition <= 0
+                or input_size_per_partition * tp_size != input_size
+                or input_size_per_partition % MXFP8_GROUP_SIZE
+                or not callable(extra_weight_attrs.get("weight_loader"))
+            ):
+                raise ValueError(
+                    "MXFP8 row sharding requires a TP loader and equal, 32-aligned input shards "
+                    f"(TP={tp_size}, local={input_size_per_partition}, global={input_size})"
+                )
         super().create_weights(
             layer,
             input_size_per_partition,

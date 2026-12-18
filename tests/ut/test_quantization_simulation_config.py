@@ -60,8 +60,8 @@ def test_mxfp8_linear_is_opt_in_k31_a3(monkeypatch, hif4):
         combined.validate_runtime(runtime)
 
 
-@pytest.mark.parametrize("eager", [True, False])
-def test_a3_tp2_requires_full_simulation_and_single_replica(monkeypatch, eager):
+@pytest.mark.parametrize("tp,eager", [(2, True), (2, False), (16, True)])
+def test_a3_tp_requires_full_simulation_and_single_replica(monkeypatch, tp, eager):
     monkeypatch.setattr(
         ascend_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
     )
@@ -72,13 +72,13 @@ def test_a3_tp2_requires_full_simulation_and_single_replica(monkeypatch, eager):
         mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
     )
     pc = runtime.parallel_config
-    pc.tensor_parallel_size = 2
+    pc.tensor_parallel_size = tp
     pc.enable_expert_parallel = False
     pc.data_parallel_size = pc.pipeline_parallel_size = 1
     options = QuantizationSimulationConfig(mxfp8_linear=True, hif4_weights=True, indexer_hif4=True)
     options.validate_runtime(runtime)
     for weights, indexer in ((False, False), (False, True), (True, False)):
-        with pytest.raises(ValueError, match="A3 TP2"):
+        with pytest.raises(ValueError, match=f"A3 TP{tp} "):
             QuantizationSimulationConfig(
                 mxfp8_linear=True, hif4_weights=weights, indexer_hif4=indexer
             ).validate_runtime(runtime)
@@ -89,8 +89,46 @@ def test_a3_tp2_requires_full_simulation_and_single_replica(monkeypatch, eager):
     ):
         with monkeypatch.context() as patch:
             patch.setattr(obj, field, value)
-            with pytest.raises(ValueError, match="A3 TP2"):
+            with pytest.raises(ValueError, match=f"A3 TP{tp} "):
                 options.validate_runtime(runtime)
+
+
+@pytest.mark.parametrize("tp", [4, 8, 16, 32, 64])
+def test_a3_tp16_only_extends_eager(monkeypatch, tp):
+    monkeypatch.setattr(
+        ascend_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    runtime = _runtime()
+    runtime.model_config.quantization = "ascend"
+    runtime.model_config.enforce_eager = tp != 16
+    runtime.compilation_config = SimpleNamespace(
+        mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
+    )
+    pc = runtime.parallel_config
+    pc.tensor_parallel_size = tp
+    pc.enable_expert_parallel = False
+    pc.data_parallel_size = pc.pipeline_parallel_size = 1
+    options = QuantizationSimulationConfig(mxfp8_linear=True, hif4_weights=True, indexer_hif4=True)
+    with pytest.raises(
+        ValueError, match="TP16 simulation requires --enforce-eager" if tp == 16 else "TP1, TP2 or TP16"
+    ):
+        options.validate_runtime(runtime)
+
+
+def test_tp16_eager_requirement_does_not_apply_to_a5(monkeypatch):
+    monkeypatch.setattr(ascend_config, "is_950", lambda: True)
+    monkeypatch.setattr(
+        ascend_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    runtime = _runtime()
+    runtime.model_config.enforce_eager = False
+    runtime.parallel_config.tensor_parallel_size = 16
+    runtime.compilation_config = SimpleNamespace(
+        mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
+    )
+    QuantizationSimulationConfig(hif4_weights=True, indexer_hif4=True).validate_runtime(runtime)
+    with pytest.raises(ValueError, match="Ascend A3"):
+        QuantizationSimulationConfig(hif4_weights=True, indexer_hif4=True, mxfp8_linear=True).validate_runtime(runtime)
 
 
 def test_simulation_defaults_do_not_constrain_existing_runtime():

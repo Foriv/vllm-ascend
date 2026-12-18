@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fixed-order Kimi K3.1 HiF4 diagnostic on one or two dedicated A3 devices.
+"""Fixed-order Kimi K3.1 HiF4 diagnostic on dedicated A3 devices.
 
 Use VLLM_ENABLE_V1_MULTIPROCESSING=0 and the V2 runner for both runs.
 Run 'eager' and 'graph' in separate processes with the same ModelSlim checkpoint
 and a JSON array of eight distinct, already templated prompt token ID lists.
 Pass --tp 2 to each run for two spawned workers with the in-process engine.
+Use --tp 16 with eager only for the four-layer E256 checkpoint on one host.
 'compare' runs offline. It checks actual V2 batch ordering before attributing
 differences to a stage. Time complete, untraced generate calls separately.
 Communication counts cover Python TP communicator calls in traced steps.
@@ -30,6 +31,8 @@ _OUTPUT = 8
 _TOP = 5
 _CONTEXT = 1024
 _TP1_TIMED = (2, 4, 8)
+_EAGER_TP = (1, 2, 16)
+_GRAPH_TP = (1, 2)
 _TRIALS = 3
 
 
@@ -126,6 +129,41 @@ def _rank_trace(worker, action, prompts=None):
     return group.rank_in_group
 
 
+def _tp16_layout(model):
+    """Read shapes on each worker before generation. Do not copy parameter data over RPC."""
+    from vllm.distributed import get_tp_group
+
+    layers = model.language_model.model.layers
+    layout = {"layers": len(layers), "dense_down": list(layers[0].mlp.down_proj.weight.shape)}
+    for i in (1, 2, 3):
+        moe = layers[i].block_sparse_moe
+        routed = moe.experts.routed_experts
+        for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+            layout[f"{i}.{name}"] = list(getattr(routed, name).shape)
+        layout[f"{i}.shared_down"] = list(moe.shared_experts.down_proj.weight.shape)
+    attn = layers[3].self_attn
+    layout["indexer_wq_b"] = list(attn.indexer.wq_b.weight.shape)
+    layout["indexer_hif4"] = any(getattr(m, "simulate_hif4", False) is True for m in attn.modules())
+    return {"rank": get_tp_group().rank_in_group, "layout": layout}
+
+
+def _validate_tp16_layout(records):
+    if sorted(r["rank"] for r in records) != list(range(16)):
+        raise ValueError("Missing TP16 worker layout")
+    expected = {"layers": 4, "dense_down": [7168, 2112], "indexer_wq_b": [4096, 1536], "indexer_hif4": True}
+    for i in (1, 2, 3):
+        expected[f"{i}.w13_weight"] = [256, 384, 1792]
+        expected[f"{i}.w13_weight_scale"] = [256, 384, 56]
+        expected[f"{i}.w2_weight"] = [256, 3584, 96]
+        expected[f"{i}.w2_weight_scale"] = [256, 3584, 3]
+        expected[f"{i}.shared_down"] = [7168, 384]
+    for record in records:
+        for name, shape in expected.items():
+            actual = record["layout"].get(name)
+            if actual != shape:
+                raise ValueError(f"TP16 rank {record['rank']} {name}: expected {shape}, got {actual}")
+
+
 def _rank_snapshot(worker):
     import torch
     from vllm.distributed import get_tp_group
@@ -208,7 +246,7 @@ def _measure(llm, prompts, sampling, synchronize, tp=1):
             start = time.perf_counter()
             replies = llm.generate(inputs, sampling, use_tqdm=False)
             # Synchronous generate returns CPU outputs. Keep worker RPC latency
-            # out of the TP2 wall time, preserving the original TP1 boundaries.
+            # out of multi-worker wall time, preserving the original TP1 boundaries.
             if tp == 1:
                 synchronize()
             elapsed = time.perf_counter() - start
@@ -237,7 +275,7 @@ def _shutdown(llm, synchronize, tp=1):
     """Release V2 graph references while model buffers are still live."""
     engine = llm.llm_engine
     try:
-        if tp == 2:
+        if tp > 1:
             llm.collective_rpc(_release_rank)
         else:
             synchronize()
@@ -274,13 +312,15 @@ def _options(model, tp):
             quantization_simulation_config=dict(mxfp8_linear=True, hif4_weights=True, indexer_hif4=True),
         ),
     )
-    if tp == 2:
+    if tp > 1:
         options.update(enable_expert_parallel=False, pipeline_parallel_size=1, data_parallel_size=1)
     sample_args = dict(temperature=0, seed=0, max_tokens=_OUTPUT, ignore_eos=True, logprobs=_TOP, detokenize=False)
     return dict(engine=options, sampling=sample_args)
 
 
 def _execution(mode, tp):
+    if tp not in (_GRAPH_TP if mode == "graph" else _EAGER_TP):
+        raise ValueError(f"Unsupported {mode} TP size: {tp}")
     graph = dict(mode=0, cudagraph_mode="FULL_DECODE_ONLY")
     graph["decode_cudagraph_capture_request_sizes" if tp == 2 else "cudagraph_capture_sizes"] = list(_CAPTURE)
     return dict(enforce_eager=False, compilation_config=graph) if mode == "graph" else dict(enforce_eager=True)
@@ -294,9 +334,9 @@ def _run(mode, model, prompts, output, tp=1):
     _check_prompts(prompts)
     if envs.VLLM_ENABLE_V1_MULTIPROCESSING:
         raise RuntimeError("Run this offline probe with VLLM_ENABLE_V1_MULTIPROCESSING=0")
-    if tp == 2 and envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn":
-        raise RuntimeError("Set VLLM_WORKER_MULTIPROC_METHOD=spawn for TP2")
-    if tp not in (1, 2) or torch.npu.device_count() != tp:
+    if tp > 1 and envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn":
+        raise RuntimeError("Set VLLM_WORKER_MULTIPROC_METHOD=spawn for multi-worker TP")
+    if torch.npu.device_count() != tp:
         raise RuntimeError("Expose exactly one dedicated A3 device per rank")
     pending = output.with_name(output.name + ".partial")
     if pending.exists() or output.exists():
@@ -305,6 +345,9 @@ def _run(mode, model, prompts, output, tp=1):
     sampling = SamplingParams(**settings["sampling"])
     llm = LLM(**settings["engine"], **_execution(mode, tp))
     try:
+        if tp == 16:
+            layouts = sorted(llm.apply_model(_tp16_layout), key=lambda r: r["rank"])
+            _validate_tp16_layout(layouts)
         synchronize = torch.npu.synchronize if tp == 1 else lambda: llm.collective_rpc("synchronize_device")
         measurements = _measure(llm, prompts, sampling, synchronize, tp)
         rows = _generate(llm, prompts, sampling, tp)
@@ -317,9 +360,11 @@ def _run(mode, model, prompts, output, tp=1):
             rows=rows,
             measurements=measurements,
         )
-        if tp == 2:
+        if tp > 1:
             synchronize()
             data["ranks"] = sorted(llm.collective_rpc(_rank_snapshot), key=lambda r: r["rank"])
+            if tp == 16:
+                data["layouts"] = layouts
         else:
             data.update(peak_allocated=torch.npu.max_memory_allocated(), peak_reserved=torch.npu.max_memory_reserved())
         # Keep traces on teardown failure. Only the final file is eligible for comparison.
@@ -334,27 +379,32 @@ def _run(mode, model, prompts, output, tp=1):
     pending.unlink()
 
 
-def _validate_tp2(run):
+def _validate_workers(run, tp):
     mode = run["mode"]
-    if run["options"] != _options(run["options"]["engine"]["model"], 2) or run.get("execution") != _execution(mode, 2):
-        raise ValueError("Unexpected TP2 execution settings")
+    if tp == 16:
+        _validate_tp16_layout(run.get("layouts", []))
+    if run["options"] != _options(run["options"]["engine"]["model"], tp) or run.get("execution") != _execution(
+        mode, tp
+    ):
+        raise ValueError(f"Unexpected TP{tp} execution settings")
     ranks = run.get("ranks", [])
     if (
-        [r["rank"] for r in ranks] != [0, 1]
-        or {r["device"] for r in ranks} != {0, 1}
-        or len({r["pid"] for r in ranks}) != 2
-        or ranks[0]["source"] != ranks[1]["source"]
+        [r["rank"] for r in ranks] != list(range(tp))
+        or {r["device"] for r in ranks} != set(range(tp))
+        or len({r["pid"] for r in ranks}) != tp
+        or len({r["source"] for r in ranks}) != 1
     ):
-        raise ValueError("Need two distinct TP2 workers and devices using the same source")
+        raise ValueError(f"Need {tp} distinct workers and devices using the same source")
     for rank in ranks:
         if (
-            rank["tp_size"] != 2
+            rank["tp_size"] != tp
             or rank["captured"] != (list(_CAPTURE) if mode == "graph" else [])
             or not rank["backend"]
+            or (tp == 16 and "hccl" not in rank["backend"].lower())
             or rank["communicator"] in ("", "NoneType")
             or not 0 < rank["peak_allocated"] <= rank["peak_reserved"]
         ):
-            raise ValueError("Invalid TP2 rank, capture, communication or memory evidence")
+            raise ValueError(f"Invalid TP{tp} rank, capture, communication or memory evidence")
 
 
 def _validate(run, mode):
@@ -363,8 +413,8 @@ def _validate(run, mode):
     if run["mode"] != mode:
         raise ValueError(f"Expected {mode} results")
     tp = run["options"].get("engine", {}).get("tensor_parallel_size", 1)
-    if tp == 2:
-        _validate_tp2(run)
+    if tp in _EAGER_TP and tp > 1:
+        _validate_workers(run, tp)
     elif tp != 1 or "ranks" in run:
         raise ValueError("Invalid tensor parallel size")
     batches = _TP1_TIMED if tp == 1 else _BATCHES
@@ -381,9 +431,9 @@ def _validate(run, mode):
     for order, row in zip(_cases(), run["rows"], strict=True):
         if row["order"] != order or len(row["outputs"]) != len(order) or len(row["steps"]) != _OUTPUT:
             raise ValueError("Incomplete or reordered test cases")
-        if tp == 2:
+        if tp > 1:
             traces = row.get("rank_steps", [])
-            if [r["rank"] for r in traces] != [0, 1] or any(r["steps"] != row["steps"] for r in traces):
+            if [r["rank"] for r in traces] != list(range(tp)) or any(r["steps"] != row["steps"] for r in traces):
                 raise ValueError("Missing or inconsistent TP rank traces")
         for n, step in enumerate(row["steps"]):
             if sorted(step["order"]) != sorted(order):
@@ -392,9 +442,9 @@ def _validate(run, mode):
             size = next(b for b in _CAPTURE if b >= len(order))
             if step["counts"] != counts or step["graph"] != (size if mode == "graph" and n else 0):
                 raise ValueError(f"Unexpected schedule or missing replay for {order} at step {n}")
-            if tp == 2:
+            if tp > 1:
                 if step["padded_tokens"] != (step["graph"] or sum(counts)):
-                    raise ValueError("Unexpected TP2 token padding")
+                    raise ValueError(f"Unexpected TP{tp} token padding")
                 calls = step["python_all_reduce"]
                 if type(calls) is not int or calls < 0 or (not step["graph"] and not calls):
                     raise ValueError("Missing TP all-reduce in a non-replayed step")
@@ -507,7 +557,7 @@ def _parse_args(argv=None):
         run.add_argument("model")
         run.add_argument("inputs", type=Path)
         run.add_argument("output", type=Path)
-        run.add_argument("--tp", type=int, choices=(1, 2), default=1)
+        run.add_argument("--tp", type=int, choices=_EAGER_TP if name == "eager" else _GRAPH_TP, default=1)
     check = commands.add_parser("compare")
     check.add_argument("eager", type=Path)
     check.add_argument("graph", type=Path)

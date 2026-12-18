@@ -92,14 +92,22 @@ experiments. All fields default to `false`.
 | `quantization_simulation_config.mxfp8_linear` | bool | `false` | Experimental A3 software simulation for Kimi K3.1 ModelSlim MXFP8 Linear projections. Decode weights at load time and round activations on each call. |
 
 The A3 path requires Kimi K3.1, ModelSlim (`--quantization ascend`), BF16,
-TP1 or TP2 and no LoRA. Use `--enforce-eager` for development on A3.
+TP1, TP2 or TP16 and no LoRA. Experimental TP16 requires `--enforce-eager`.
 
-TP2 requires all three simulation flags, DP1, PP1 and
+TP2 and TP16 require all three simulation flags, DP1, PP1 and
 expert parallelism disabled. Each row-parallel MXFP8 shard must contain
 whole groups of 32 input channels. The standard TP loader partitions
 weights and E8M0 scales along their respective input dimensions. Each
 rank decodes its own shard, rounds local activations and uses the model's
-usual TP reductions. The expert count stays unchanged on both ranks.
+usual TP reductions. The expert count stays unchanged on every rank.
+For TP16, the 33792-channel dense down projection has 2112 channels and
+66 MXFP8 scales per row on each rank. The routed down projection has
+192 channels and three complete 64-channel HiF4 blocks per rank.
+Use `--tensor-parallel-size 16` in the eager example below for this layout.
+The four-layer E256 diagnostic in `tests/e2e/quantization/hif4_a3_batch_probe.py`
+accepts `eager MODEL PROMPTS OUTPUT --tp 16`. On a dedicated host it checks
+the loaded shapes on every worker before generating, then validates HCCL
+and per-rank traces. TP16 device execution still needs validation.
 
 ```shell
 --tensor-parallel-size 2 --enforce-eager \
@@ -142,7 +150,7 @@ batch instead reserves one slot per dispatched row, capped by the number
 of local experts. The graph reselects experts and group counts on device
 on every replay. For example, four requests with Top16 routing need at
 most 64 slots per rank, including a three-request batch padded to four.
-Both TP ranks keep all expert IDs. They split the intermediate channels
+All TP ranks keep all expert IDs. They split the intermediate channels
 of gate/up and down and use the existing TP reductions. Overlapping
 routes leave zero-count groups whose weights
 are still decoded. Larger capture sizes can therefore cost more than eager

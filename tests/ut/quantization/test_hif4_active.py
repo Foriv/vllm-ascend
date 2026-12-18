@@ -12,10 +12,13 @@ from vllm_ascend.quantization.hif4_workspace import HiF4Workspace
 from vllm_ascend.quantization.methods.w4a4 import w4a4_hifp4 as schemes
 
 
-def _layer(experts=37):
+def _layer(experts=37, intermediate=128):
     generator = torch.Generator().manual_seed(293)
     layer = SimpleNamespace(moe_config=SimpleNamespace(has_bias=False, ep_size=1))
-    for name, shape in (("w13_weight", (experts, 256, 32)), ("w2_weight", (experts, 64, 64))):
+    for name, shape in (
+        ("w13_weight", (experts, 2 * intermediate, 32)),
+        ("w2_weight", (experts, 64, intermediate // 2)),
+    ):
         packed = torch.randint(256, shape, generator=generator, dtype=torch.uint8)
         bits = torch.randint(-(2**31), 2**31, (*shape[:2], shape[2] // 32), generator=generator, dtype=torch.int32)
         bits[::2, 0] = 0x7FFF5FC0  # NaN bit containers are legal scales.
@@ -203,15 +206,34 @@ def test_both_expert_projections_reuse_scratch_across_padded_batches(simulation,
     assert buffers == {pools["moe_active"].buffers[0].data_ptr()}
 
 
-def _tp2_shard(layer, rank):
+def _tp_shard(layer, rank, tp):
     """Keep expert IDs, splitting gate and up separately and down along its packed input."""
     shard = SimpleNamespace(moe_config=layer.moe_config)
     for suffix in ("weight", "weight_scale"):
         gate, up = getattr(layer, "w13_" + suffix).chunk(2, dim=1)
-        local = torch.cat([part.chunk(2, dim=1)[rank] for part in (gate, up)], dim=1)
+        local = torch.cat([part.chunk(tp, dim=1)[rank] for part in (gate, up)], dim=1)
         setattr(shard, "w13_" + suffix, local)
-        setattr(shard, "w2_" + suffix, getattr(layer, "w2_" + suffix).chunk(2, dim=2)[rank].contiguous())
+        setattr(shard, "w2_" + suffix, getattr(layer, "w2_" + suffix).chunk(tp, dim=2)[rank].contiguous())
     return shard
+
+
+def test_tp16_active_experts_match_full_gate_up_and_down():
+    # Use K3.1's actual intermediate dimension with a reduced hidden dimension.
+    layer = _layer(5, intermediate=3072)
+    ids = torch.tensor([0, 2, 4])
+    decoder = active._A3TileDecoder(torch.device("cpu"))
+    gate, up = dequantize_hif4_weight_stack(layer.w13_weight, layer.w13_weight_scale)[ids].chunk(2, dim=1)
+    down = dequantize_hif4_weight_stack(layer.w2_weight, layer.w2_weight_scale)[ids]
+    for rank in range(16):
+        shard = _tp_shard(layer, rank, 16)
+        assert shard.w2_weight_scale.shape == (5, 64, 3)
+        local = slice(rank * 192, (rank + 1) * 192)
+        w13 = torch.empty((len(ids), 64, 384), dtype=torch.bfloat16)
+        w2 = torch.empty((len(ids), 192, 64), dtype=torch.bfloat16)
+        active._decode_active(shard.w13_weight, shard.w13_weight_scale, ids, w13, decoder)
+        active._decode_active(shard.w2_weight, shard.w2_weight_scale, ids, w2, decoder)
+        assert torch.equal(w13.transpose(1, 2), torch.cat((gate[:, local], up[:, local]), dim=1))
+        assert torch.equal(w2.transpose(1, 2), down[:, :, local])
 
 
 @pytest.mark.parametrize("kind", [0, 1])
@@ -253,7 +275,7 @@ def test_tp2_fixed_decode_matches_decoded_shards_with_changing_routes(simulation
     for rank in range(2):
         # Each worker has an independent workspace in production.
         pools.clear()
-        shard = _tp2_shard(layer, rank)
+        shard = _tp_shard(layer, rank, 2)
         scheme = schemes.AscendW4A4HiF4PseudoQuantFusedMoEMethod()
         method = object.__new__(active.ActiveHiF4MoEMethod)
         method.decoder = active._A3TileDecoder(torch.device("cpu"))

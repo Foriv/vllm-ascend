@@ -508,18 +508,21 @@ class QuantizationSimulationConfig:
                 vc.model_config.hf_config.model_type != "kimi_k31"
                 or vc.model_config.quantization != "ascend"
                 or str(vc.model_config.dtype) != "torch.bfloat16"
-                or pc.tensor_parallel_size not in (1, 2)
+                or pc.tensor_parallel_size not in (1, 2, 16)
             ):
-                raise ValueError("MXFP8 Linear simulation requires Kimi K3.1 ModelSlim, BF16, TP1 or TP2")
-            # Both ranks dispatch the same experts and shard only the intermediate
-            # width. Keep the same topology for eager and full decode replay.
-            if pc.tensor_parallel_size == 2 and (
+                raise ValueError("MXFP8 Linear simulation requires Kimi K3.1 ModelSlim, BF16, TP1, TP2 or TP16")
+            # Each TP rank dispatches the same experts and shards the intermediate width.
+            if pc.tensor_parallel_size > 1 and (
                 not (self.hif4_weights and self.indexer_hif4)
                 or pc.enable_expert_parallel
                 or pc.data_parallel_size != 1
                 or pc.pipeline_parallel_size != 1
             ):
-                raise ValueError("Kimi K3.1 A3 TP2 requires HiF4 weights and Indexer, DP1, PP1 and no EP")
+                raise ValueError(
+                    f"Kimi K3.1 A3 TP{pc.tensor_parallel_size} requires HiF4 weights and Indexer, DP1, PP1 and no EP"
+                )
+            if pc.tensor_parallel_size == 16 and not vc.model_config.enforce_eager:
+                raise ValueError("Kimi K3.1 A3 TP16 simulation requires --enforce-eager")
             if not vc.model_config.enforce_eager and not (self.hif4_weights and self.indexer_hif4):
                 raise ValueError("Kimi K3.1 A3 decode graphs require HiF4 weights and Indexer simulation")
         elif not is_950() or str(vc.model_config.dtype) != "torch.bfloat16":
