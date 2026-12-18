@@ -156,6 +156,16 @@ W4A8 checkpoints do not exercise this path. Mixed HiF4 checkpoints also need
 `hif4_weights=true` for the existing packed expert path. This option does not
 enable MXFP8 MoE kernels, quantize expert activations or change the KV cache.
 
+For Kimi K3.1 HiFlatQuant checkpoints, use A3 eager mode with TP1, PP1, DP1,
+expert parallelism disabled, and the same simulation flags as above.
+The `W4A4_HIFP4_FLATQUANT` routed and `W4A8_HIFP4_MXFP8_FLATQUANT` shared
+experts load separate `input_scale`, `right_trans` and `left_trans` factors
+for each projection. Each BF16 input is scaled by channel, reshaped into
+a matrix, multiplied on the right and then multiplied by the transposed
+left factor. Gate and up therefore run separately before the usual
+activation. Use weights calibrated with BF16 expert inputs and keep the
+transform tensors in the checkpoint. There is no extra runtime switch.
+
 With both A3 simulation flags (`mxfp8_linear` and `hif4_weights`) enabled,
 bias-free routed experts without expert parallelism decode only non-empty
 local groups in eager execution, including prefill. Each captured decode

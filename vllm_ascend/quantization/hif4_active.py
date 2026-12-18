@@ -15,6 +15,7 @@ from vllm_ascend.quantization.hif4_format import (
     dequantize_hif4_weight_stack,
 )
 from vllm_ascend.quantization.hif4_workspace import get_hif4_workspace
+from vllm_ascend.quantization.hiflatquant import transform_input
 
 # Bound *packed* gather scratch independently of the decoder's row tiling.
 _GATHER_EXPERTS = 16
@@ -85,9 +86,17 @@ def _active_groups(
 
 
 def _decode_active(
-    packed: torch.Tensor, scales: torch.Tensor, ids: torch.Tensor, out: torch.Tensor, decoder: _A3TileDecoder
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    ids: torch.Tensor,
+    out: torch.Tensor,
+    decoder: _A3TileDecoder,
+    *,
+    outputs: slice | None = None,
 ) -> None:
     if ids.numel() == packed.shape[0]:
+        if outputs is not None:
+            packed, scales = packed[:, outputs], scales[:, outputs]
         dequantize_hif4_weight_stack(packed, scales, out=out, decode_tile=decoder, tile_elements=_A3_TILE_ELEMENTS)
         return
     # View metadata as integers before gathering. Valid bit containers can
@@ -95,9 +104,14 @@ def _decode_active(
     bits = scales.view(torch.int32)
     for start in range(0, ids.numel(), _GATHER_EXPERTS):
         selected = ids[start : start + _GATHER_EXPERTS]
+        codes = packed.index_select(0, selected)
+        fields = bits.index_select(0, selected).view(torch.float32)
+        if outputs is not None:
+            # Slice after the bounded gather to avoid materializing a strided full stack.
+            codes, fields = codes[:, outputs], fields[:, outputs]
         dequantize_hif4_weight_stack(
-            packed.index_select(0, selected),
-            bits.index_select(0, selected).view(torch.float32),
+            codes,
+            fields,
             out=out[start : start + selected.numel()],
             decode_tile=decoder,
             tile_elements=_A3_TILE_ELEMENTS,
@@ -119,10 +133,39 @@ def _active_gmm(inputs: MoEMlpComputeInput, x: torch.Tensor, name: str, decoder:
     )
     if not ids.numel():
         raise ValueError("Non-empty routed rows require at least one active expert")
-    shape = (ids.numel(), x.shape[-1], packed.shape[1])
+    if getattr(layer, "hiflat_enabled", False) is True:
+        if capturing:
+            raise ValueError("HiFlatQuant routing requires eager execution")
+        # Dispatch has already grouped the rows. Select factors by the original
+        # expert ID for every row, including repeated assignments to one expert.
+        rows = torch.repeat_interleave(ids, counts, output_size=x.shape[0])
+        if name == "w13_weight":
+            middle = packed.shape[1] // 2
+            gate = _project(
+                packed, scales, ids, counts, transform_input(layer, "w1", x, rows), decoder, slice(0, middle)
+            )
+            up = _project(
+                packed, scales, ids, counts, transform_input(layer, "w3", x, rows), decoder, slice(middle, None)
+            )
+            return torch.cat((gate, up), dim=-1)
+        x = transform_input(layer, "w2", x, rows)
+    return _project(packed, scales, ids, counts, x, decoder)
+
+
+def _project(
+    packed: torch.Tensor,
+    scales: torch.Tensor,
+    ids: torch.Tensor,
+    counts: torch.Tensor,
+    x: torch.Tensor,
+    decoder: _A3TileDecoder,
+    outputs: slice | None = None,
+) -> torch.Tensor:
+    width = packed.shape[1] if outputs is None else packed.shape[1] // 2
+    shape = (ids.numel(), x.shape[-1], width)
     workspace, locked = get_hif4_workspace(packed.device, "moe_active")
     with workspace.lease((shape,), locked=locked) as (weight,), torch.no_grad():
-        _decode_active(packed, scales, ids, weight, decoder)
+        _decode_active(packed, scales, ids, weight, decoder, outputs=outputs)
         return torch_npu.npu_grouped_matmul(
             x=[x], weight=[weight], split_item=2, group_list_type=1, group_type=0, group_list=counts
         )[0]

@@ -13,6 +13,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from vllm.config import get_current_vllm_config
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.quantization.hif4_format import (
@@ -21,6 +22,7 @@ from vllm_ascend.quantization.hif4_format import (
     dequantize_hif4_weight_stack,
 )
 from vllm_ascend.quantization.hif4_workspace import get_hif4_workspace
+from vllm_ascend.quantization.hiflatquant import flat_parameters, require_flat_parameters, transform_input
 
 from ..base import AscendLinearScheme, AscendMoEScheme, QuantType
 from ..registry import register_scheme
@@ -247,3 +249,80 @@ class AscendW4A4HiF4PseudoQuantFusedMoEMethod(AscendMoEScheme):
                 shared_experts=shared_experts,
                 shared_experts_input=shared_experts_input,
             )
+
+
+def _require_flat_runtime() -> None:
+    vc = get_current_vllm_config()
+    pc = vc.parallel_config
+    if (
+        not get_ascend_config().quantization_simulation_config.mxfp8_linear
+        or not vc.model_config.enforce_eager
+        or pc.tensor_parallel_size != 1
+        or pc.pipeline_parallel_size != 1
+        or pc.data_parallel_size != 1
+        or pc.enable_expert_parallel
+    ):
+        raise ValueError("Kimi HiFlatQuant requires A3 simulation, eager TP1 PP1 DP1 and no expert parallelism")
+
+
+@register_scheme("W4A8_HIFP4_MXFP8_FLATQUANT", "linear")
+class HiFlatQuantSharedLinear(AscendW4A4HiF4PseudoQuantLinearMethod):
+    """Keep the resident shared weights, but apply separate transforms to the two input branches."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        _require_flat_runtime()
+
+    def validate_weight_shapes(self, layer, input_size, output_size, input_size_per_partition, output_partition_sizes):
+        if not self._is_resident_shared(layer) or input_size != input_size_per_partition:
+            raise ValueError("HiFlatQuant requires unsharded Kimi shared expert projections")
+        self._gate_up = layer.prefix.endswith(".gate_up_proj")
+        if self._gate_up and (len(output_partition_sizes) != 2 or len(set(output_partition_sizes)) != 1):
+            raise ValueError("HiFlatQuant requires equally sized gate and up projections")
+
+    def get_pergroup_param(self, input_size, output_size, params_dtype, layer_type=None):
+        params = super().get_pergroup_param(input_size, output_size, params_dtype, layer_type)
+        for branch in ("w1", "w3") if self._gate_up else ("w2",):
+            params.update(flat_parameters(branch, input_size))
+        return params
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        require_flat_parameters(layer, ("w1", "w3") if self._gate_up else ("w2",))
+        super().process_weights_after_loading(layer)
+
+    @torch.no_grad()
+    def apply(self, layer, x, bias=None, tp_rank=0):
+        if not self._gate_up:
+            return F.linear(transform_input(layer, "w2", x), layer.weight, bias)
+        gate, up = layer.weight.chunk(2, dim=0)
+        gate_bias, up_bias = (None, None) if bias is None else bias.chunk(2)
+        return torch.cat(
+            (
+                F.linear(transform_input(layer, "w1", x), gate, gate_bias),
+                F.linear(transform_input(layer, "w3", x), up, up_bias),
+            ),
+            dim=-1,
+        )
+
+
+@register_scheme("W4A4_HIFP4_FLATQUANT", "moe")
+class HiFlatQuantRoutedMoE(AscendW4A4HiF4PseudoQuantFusedMoEMethod):
+    def __init__(self) -> None:
+        super().__init__()
+        _require_flat_runtime()
+
+    def get_dynamic_quant_param(self, num_experts, intermediate_size_per_partition, hidden_sizes, params_dtype):
+        params = super().get_dynamic_quant_param(
+            num_experts, intermediate_size_per_partition, hidden_sizes, params_dtype
+        )
+        for branch in ("w1", "w3"):
+            params.update(flat_parameters(branch, hidden_sizes, num_experts))
+        params.update(flat_parameters("w2", intermediate_size_per_partition, num_experts))
+        return params
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        require_flat_parameters(layer, ("w1", "w3", "w2"))
+        super().process_weights_after_loading(layer)
+        if not self._active_only:
+            raise ValueError("HiFlatQuant requires the active-expert dispatch path")
+        layer.hiflat_enabled = True

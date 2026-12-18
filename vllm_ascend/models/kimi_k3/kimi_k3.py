@@ -103,6 +103,7 @@ from vllm_ascend.ops.kimi_kda import (
 from vllm_ascend.ops.kimi_pixel_norm import build_kimi_pixel_norm
 from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
+from vllm_ascend.quantization.hiflatquant import HiFlatQuantLoader
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
@@ -1671,6 +1672,13 @@ class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneratio
             self.language_model.make_empty_intermediate_tensors
         )
         self.media_placeholder = self.config.media_placeholder_token_id
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # AutoWeightsLoader groups adjacent prefixes and may enter the inner
+        # text model more than once. Validate only after the last shard.
+        flat = HiFlatQuantLoader(dict(self.named_parameters()))
+        loaded_params = super().load_weights(flat.filter_weights(weights))
+        return loaded_params | flat.finish()
 
     def get_language_model(self) -> AscendKimiLinearForCausalLM:
         return self.language_model
