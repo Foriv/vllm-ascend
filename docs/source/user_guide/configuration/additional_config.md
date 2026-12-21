@@ -90,6 +90,7 @@ experiments. All fields default to `false`.
 | `quantization_simulation_config.hif4_weights` | bool | `false` | Permit weight-only simulation of ModelSlim `W4A4_HIFP4` and `W4A8_HIFP4_MXFP8` checkpoints. Ascend 950 keeps packed weights resident and decodes each executing layer into reusable BF16 workspace. Use eager or `FULL_DECODE_ONLY` with compilation mode `NONE` on Ascend 950. See the A3 execution modes below. Indexer simulation can be enabled independently. Requires non-fused ND execution and BF16 MoE activations. |
 | `quantization_simulation_config.indexer_hif4` | bool | `false` | Apply a HiF4 quantize/dequantize round trip to Kimi K3.1 Indexer Q and each new K after Hadamard. Store restored K in the ordinary BF16 cache for BF16 Lightning Indexer. Requires `indexer_kv_dtype=auto`; the main KV cache remains independently configured. |
 | `quantization_simulation_config.mxfp8_linear` | bool | `false` | Experimental A3 software simulation for Kimi K3.1 ModelSlim MXFP8 Linear projections. Decode weights at load time and round activations on each call. |
+| `quantization_simulation_config.dsa_fp8_kv` | bool | `false` | Simulate main DSA A16C8 on A3. Requires `mxfp8_linear` and local `--kv-cache-dtype auto`. Round normalized latent KV to E4M3FN per 128 columns and restore BF16 before writing the cache. |
 
 The A3 path requires Kimi K3.1, ModelSlim (`--quantization ascend`), BF16,
 TP1, TP2 or TP16 and no LoRA. Experimental TP16 requires `--enforce-eager`.
@@ -127,6 +128,21 @@ This diagnostic still needs four-host device validation.
 --attention_config.indexer_kv_dtype auto \
 --additional-config '{"weight_nz_mode":0,"quantization_simulation_config":{"mxfp8_linear":true,"hif4_weights":true,"indexer_hif4":true}}'
 ```
+
+To also model A5 main DSA FP8 rounding on A3, keep the physical caches
+in BF16 and opt in separately from the HiF4 Indexer:
+
+```shell
+--dtype bfloat16 --enforce-eager --kv-cache-dtype auto \
+--attention_config.indexer_kv_dtype auto \
+--additional-config '{"weight_nz_mode":0,"quantization_simulation_config":{"mxfp8_linear":true,"hif4_weights":true,"indexer_hif4":true,"dsa_fp8_kv":true}}'
+```
+
+Each new normalized 512-wide row uses four FP32 scales (block maximum
+absolute value divided by 448), independent of the MXFP8 Linear scales.
+The query and the separate position component stay BF16. The BF16
+attention kernel reads restored rows without re-quantizing history.
+This option does not reduce KV allocation or enable native FP8 kernels.
 
 > **A3 teardown warning:** With driver 26.0.rc1.b082, CANN 9.3.0 and
 > torch-npu 2.10.0.post7, a batched graph test produced correct replay

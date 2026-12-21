@@ -38,6 +38,11 @@ Indexer storage. Keeping `fp8`, `int8` or `mxfp4` for that argument raises an
 error instead of silently replacing a requested native cache format. The main
 `--kv-cache-dtype fp8` is unaffected.
 
+For Kimi K3.1 on A3, [the additional configuration guide](../configuration/additional_config.md)
+describes the optional `dsa_fp8_kv` simulation. A3 keeps the main cache in
+BF16 and simulates FP8 rounding on write. The native Ascend 950 command
+above continues to use its physical FP8 layout.
+
 For weight and Indexer simulation, the experimental decode graph configuration is:
 
 ```bash

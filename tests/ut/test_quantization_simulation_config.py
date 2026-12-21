@@ -27,6 +27,33 @@ def _runtime():
     )
 
 
+def test_dsa_fp8_kv_requires_a3_and_local_bf16_cache(monkeypatch):
+    runtime = _runtime()
+    runtime.model_config.quantization = "ascend"
+    runtime.parallel_config.tensor_parallel_size = 1
+    runtime.cache_config = SimpleNamespace(cache_dtype="auto")
+    assert not QuantizationSimulationConfig().dsa_fp8_kv
+    with pytest.raises(ValueError, match="mxfp8_linear"):
+        QuantizationSimulationConfig(dsa_fp8_kv=True).validate_runtime(runtime)
+    config = QuantizationSimulationConfig(mxfp8_linear=True, dsa_fp8_kv=True)
+    for device in (AscendDeviceType.A5, AscendDeviceType.A3):
+        profile = get_hardware_profile(device)
+        monkeypatch.setattr(ascend_config, "get_current_hardware_profile", lambda p=profile: p)
+        if device == AscendDeviceType.A5:
+            with pytest.raises(ValueError, match="Ascend A3"):
+                config.validate_runtime(runtime)
+        else:
+            config.validate_runtime(runtime)
+    for dtype in ("int8", "fp8", "turboquant"):
+        runtime.cache_config.cache_dtype = dtype
+        with pytest.raises(ValueError, match="kv-cache-dtype auto"):
+            config.validate_runtime(runtime)
+    runtime.cache_config.cache_dtype = "auto"
+    runtime.kv_transfer_config = object()
+    with pytest.raises(ValueError, match="local KV"):
+        config.validate_runtime(runtime)
+
+
 @pytest.mark.parametrize("hif4", [True, False])
 def test_mxfp8_linear_is_opt_in_k31_a3(monkeypatch, hif4):
     config = QuantizationSimulationConfig(mxfp8_linear=True, hif4_weights=hif4)

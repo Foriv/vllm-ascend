@@ -35,6 +35,58 @@ def mock_scatter_nd_update(monkeypatch):
     monkeypatch.setattr(sparse_mla.torch_npu, "npu_scatter_nd_update_", scatter, raising=False)
 
 
+def test_native_fp8_cache_keeps_its_own_writer(monkeypatch):
+    impl = SimpleNamespace(
+        simulate_dsa_fp8_kv=False,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        num_kv_heads=1,
+        kv_a_layernorm=SimpleNamespace(weight=torch.ones(512), variance_epsilon=1e-5),
+        sfa_qsfa_tile_size=128,
+        use_rope=False,
+        enable_sparse_sfa_turboquant=False,
+        enable_sparse_sfa_c8=True,
+        c8_cache_dtype=torch.float8_e4m3fn,
+    )
+    native = MagicMock()
+    simulated = MagicMock()
+    monkeypatch.setattr(sparse_mla, "custom_kv_rmsnorm_rope", native)
+    monkeypatch.setattr(sparse_mla, "fake_quant_dsa_fp8_kv", simulated)
+    kv = torch.zeros(2, 576, dtype=torch.bfloat16)
+    result = AscendSFAImpl._exec_kv_local(impl, kv, None, None, (), torch.arange(2), None)
+    assert result is native.return_value
+    native.assert_called_once()
+    assert native.call_args.kwargs["dst_type"] == torch.float8_e4m3fn
+    simulated.assert_not_called()
+
+
+@pytest.mark.parametrize("position_dim", [0, 64])
+def test_dsa_fp8_write_after_norm_preserves_history_and_position(monkeypatch, position_dim):
+    impl = SimpleNamespace(
+        simulate_dsa_fp8_kv=True,
+        kv_lora_rank=512,
+        qk_rope_head_dim=position_dim,
+        kv_a_layernorm=SimpleNamespace(weight=torch.ones(512), variance_epsilon=1e-5),
+        sfa_qsfa_tile_size=128,
+        use_rope=False,
+    )
+    monkeypatch.setattr(sparse_mla.torch_npu, "npu_rms_norm", lambda x, gamma, epsilon: (x * 2, None), raising=False)
+    cache = tuple(torch.full((2, 4, 1, d), 17, dtype=torch.bfloat16) for d in (512, position_dim))
+    expected = [t.clone() for t in cache]
+    generator = torch.Generator().manual_seed(1)
+    for destinations in ([0, 3, 4, -1], [4, 7, -1, -1], [-1] * 4):
+        x = torch.randn(4, 512 + position_dim, generator=generator).bfloat16()
+        slots = torch.tensor(destinations)
+        AscendSFAImpl._exec_kv_local(impl, x, None, None, cache, slots, None)
+        restored = sparse_mla.fake_quant_dsa_fp8_kv(x[:, :512] * 2, 128)
+        for i, slot in enumerate(destinations):
+            if slot >= 0:
+                expected[0][slot // 4, slot % 4, 0] = restored[i]
+                expected[1][slot // 4, slot % 4, 0] = x[i, 512:]
+        for actual, target in zip(cache, expected):
+            assert torch.equal(actual, target)
+
+
 @pytest.mark.parametrize("block_size", [128, 640])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])

@@ -82,6 +82,7 @@ from vllm_ascend.quantization.methods import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
+from vllm_ascend.quantization.mxfp8_simulation import fake_quant_dsa_fp8_kv
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
@@ -862,6 +863,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     # HIF8 C8 is per-layer (ModelSlim QK_HIF8_PER_TENSOR recipe): the flag is
     # flipped on in process_weights_after_loading once the weights are loaded.
     enable_sparse_sfa_hif8: bool = False
+    simulate_dsa_fp8_kv: bool = False
 
     supports_pcp: ClassVar[bool] = True
     o_proj_full_pools: ClassVar[dict[Any, torch.Tensor]] = {}
@@ -982,6 +984,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         # applies only to layers that own an indexer cache.
         self._update_indexer_cache_enabled()
         self.store_kv_cache_on_host = ascend_config.sparse_kv_offload_config.enabled
+        simulation = getattr(ascend_config, "quantization_simulation_config", None)
+        self.simulate_dsa_fp8_kv = getattr(simulation, "dsa_fp8_kv", False) is True
+        if self.simulate_dsa_fp8_kv and (
+            type(self) is not AscendSFAImpl or self.store_kv_cache_on_host or not self.is_kimi_k31
+        ):
+            raise ValueError("DSA FP8 KV simulation requires standard local Kimi K3.1 SFA")
         # The draft cache dtype can differ from the target config.
         self.kv_cache_dtype = self.vllm_config.cache_config.cache_dtype
         self.enable_sparse_sfa_turboquant = self.kv_cache_dtype == TURBOQUANT_CACHE_DTYPE
@@ -1139,6 +1147,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             self._parallel_o_proj.enable()
 
         self._load_hif8_quant_scales()
+        if self.simulate_dsa_fp8_kv and self.enable_sparse_sfa_hif8:
+            raise ValueError("DSA FP8 KV simulation cannot use a native HiF8 cache")
 
     def _load_hif8_quant_scales(self) -> None:
         """Pick up the HIF8 C8 flag and the static per-tensor scales.
@@ -1169,6 +1179,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         self._quant_type = type(quant_method) if quant_method is not None else None
 
+        # Fused preprocessors own the cache write and would bypass software QDQ.
+        if getattr(self, "simulate_dsa_fp8_kv", False) is True:
+            return PreprocessType.NATIVE
         pp_type = self._fused_preprocess_type()
         if pp_type is not None and self._try_enable_type(pp_type, act_dtype):
             return pp_type
@@ -1527,6 +1540,20 @@ class AscendSFAImpl(MLAAttentionImpl):
         attn_metadata: M,
     ):
         """Process and write KV whose PCP exchange has already completed."""
+        if getattr(self, "simulate_dsa_fp8_kv", False) is True:
+            assert self.kv_a_layernorm is not None
+            latent, position = kv_no_split.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+            normalized, _ = torch_npu.npu_rms_norm(
+                latent.contiguous(), self.kv_a_layernorm.weight, epsilon=self.kv_a_layernorm.variance_epsilon
+            )
+            restored = fake_quant_dsa_fp8_kv(normalized, self.sfa_qsfa_tile_size)
+            _write_simulated_dsa_rows(kv_cache[0], restored, slots)
+            if self.qk_rope_head_dim:
+                position = position.reshape(-1, 1, 1, self.qk_rope_head_dim).contiguous()
+                if self.use_rope:
+                    position = torch_npu.npu_interleave_rope(position, cos, sin)
+                _write_simulated_dsa_rows(kv_cache[1], position, slots)
+            return None, None
         if self.qk_rope_head_dim == 0 and not self.enable_sparse_sfa_c8:
             assert self.kv_a_layernorm is not None
             values = self.kv_a_layernorm(kv_no_split.reshape(-1, self.kv_lora_rank))
@@ -2525,6 +2552,18 @@ def turboquant_kv_rmsnorm_rope(
         nibbles,
         scale.contiguous().view(torch.int8),
     )
+
+
+def _write_simulated_dsa_rows(cache: torch.Tensor, values: torch.Tensor, slots: torch.Tensor) -> None:
+    """Write only new rows. Keep padded slots invalid and never flatten strided pages."""
+    if cache.dtype != torch.bfloat16 or cache.shape[-1] != values.shape[-1]:
+        raise ValueError("DSA FP8 simulation requires separate BF16 cache components")
+    rows = values.reshape(-1, values.shape[-1])
+    indices = slots[: rows.shape[0]]
+    if cache.is_contiguous():
+        torch_npu.npu_scatter_nd_update_(cache.view(-1, rows.shape[-1]), indices.view(-1, 1), rows)
+    else:
+        write_dsa_cache(cache, rows, indices)
 
 
 def custom_kv_rmsnorm_rope(

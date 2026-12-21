@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Torch-only ModelSlim MXFP8 Linear arithmetic. No device FP8 casts."""
+"""Torch-only E4M3FN arithmetic for A3 MXFP8 Linear and DSA KV simulation."""
 
 import torch
 import torch.nn.functional as F
@@ -56,6 +56,42 @@ def dequantize_mxfp8_weight(weight: torch.Tensor, scale: torch.Tensor) -> torch.
     return result
 
 
+def _round_e4m3fn(normalized: torch.Tensor, shift: int | torch.Tensor) -> torch.Tensor:
+    """Round normalized FP32 values to the E4M3FN grid, including subnormals."""
+    exponent = ((normalized.view(torch.int32) >> shift) & 0xFF) - _E8M0_BIAS
+    step = _power_of_two((exponent - _E4M3_MANTISSA_BITS).clamp_min(_E4M3_MIN_STEP_EXP), shift)
+    rounded = torch.round(normalized / step) * step
+    return rounded.clamp(-_E4M3_MAX, _E4M3_MAX)
+
+
+def fake_quant_dsa_fp8_kv(x: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """Simulate A5 dynamic block quantization on normalized latent KV only.
+
+    Each token and column tile has its own continuous FP32 dequantization
+    scale. No E8M0 rounding, query quantization or physical FP8 cache.
+    """
+    if x.dtype != torch.bfloat16 or x.ndim == 0 or not x.shape[-1] or tile_size <= 0 or x.shape[-1] % tile_size:
+        raise ValueError("DSA FP8 KV requires BF16 with a positive whole number of tiles per row")
+    if x.numel() == 0:
+        return x
+    blocks = x.float().unflatten(-1, (-1, tile_size))
+    scale = blocks.abs().amax(dim=-1, keepdim=True) / _E4M3_MAX
+    scale = torch.where(scale == 0, 1.0, scale)
+    # A3 FP32 division may miss by one ULP at an E4M3FN midpoint (e.g.
+    # 186 / (248 / 448) becomes 336 instead of 336.0000305175781).
+    # Refine around a BF16 estimate. Splitting the scale into 8 and <=16
+    # significant bits makes both products with the estimate exact in FP32
+    # near rounding boundaries, before the final FP32 addition.
+    estimate = (blocks / scale).bfloat16().float()
+    scale_hi = scale.bfloat16().float()
+    residual = (blocks - estimate * scale_hi) - estimate * (scale - scale_hi)
+    normalized = estimate + residual / scale
+    shift: int | torch.Tensor = _FP32_MANTISSA_BITS
+    if x.device.type == "npu" and torch.npu.is_current_stream_capturing():
+        shift = hif4_shift_amount(normalized.view(torch.int32), _FP32_MANTISSA_BITS)
+    return (_round_e4m3fn(normalized, shift) * scale).flatten(-2).bfloat16()
+
+
 def fake_quant_mxfp8_activation(x: torch.Tensor) -> torch.Tensor:
     """Kimi scale_alg=0, E4M3FN round-to-nearest-even, saturated, then BF16."""
     if x.dtype != torch.bfloat16 or x.ndim == 0 or x.shape[-1] == 0:
@@ -81,10 +117,7 @@ def fake_quant_mxfp8_activation(x: torch.Tensor) -> torch.Tensor:
     # Compute spacing *after* normalization: a BF16 subnormal can be a
     # normal E4M3FN value when scaled by 2**127.
     normalized = blocks * inverse
-    exponent = ((normalized.view(torch.int32) >> shift) & 0xFF) - _E8M0_BIAS
-    step = _power_of_two((exponent - _E4M3_MANTISSA_BITS).clamp_min(_E4M3_MIN_STEP_EXP), shift)
-    rounded = torch.round(normalized / step) * step
-    restored = rounded.clamp(-_E4M3_MAX, _E4M3_MAX) / inverse
+    restored = _round_e4m3fn(normalized, shift) / inverse
     # A nonfinite maximum invalidates its shared scale only.
     restored = restored.masked_fill(max_exp == _E8M0_NAN - _E8M0_BIAS, float("nan"))
     return restored.flatten(-2)[..., :width].to(torch.bfloat16)

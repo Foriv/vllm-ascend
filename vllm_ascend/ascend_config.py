@@ -496,6 +496,7 @@ class QuantizationSimulationConfig:
     hif4_weights: bool = False
     indexer_hif4: bool = False
     mxfp8_linear: bool = False
+    dsa_fp8_kv: bool = False
 
     def is_a3_e256_pipeline(self, vc: VllmConfig) -> bool:
         pc = vc.parallel_config
@@ -509,6 +510,11 @@ class QuantizationSimulationConfig:
         )
 
     def validate_runtime(self, vc: VllmConfig) -> None:
+        if self.dsa_fp8_kv:
+            if not self.mxfp8_linear:
+                raise ValueError("DSA FP8 KV simulation requires the A3 mxfp8_linear path")
+            if vc.cache_config.cache_dtype != "auto" or getattr(vc, "kv_transfer_config", None) is not None:
+                raise ValueError("DSA FP8 KV simulation requires --kv-cache-dtype auto and local KV storage")
         if not (self.hif4_weights or self.indexer_hif4 or self.mxfp8_linear):
             return
         if self.mxfp8_linear:
