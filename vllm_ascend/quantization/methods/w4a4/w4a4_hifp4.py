@@ -118,10 +118,14 @@ class AscendW4A4HiF4PseudoQuantLinearMethod(AscendLinearScheme):
         _validate_packed(layer.weight, layer.weight_scale)
         shape = (layer.weight.shape[0], layer.weight.shape[1] * 2)
         if shared:
-            # Use the same bounded decoder as the scratch path. Replace the
-            # packed pair only once the entire projection has been decoded.
+            # Delay the MoE import until schemes are registered. The lookup
+            # tables only live for this load, shared across all row tiles.
+            from vllm_ascend.quantization.hif4_active import _A3TileDecoder
+
             weight = layer.weight.new_empty(shape, dtype=torch.bfloat16)
-            dequantize_hif4_linear_into(layer.weight, layer.weight_scale, weight)
+            dequantize_hif4_linear_into(
+                layer.weight, layer.weight_scale, weight, decode_tile=_A3TileDecoder(layer.weight.device)
+            )
             layer.weight = torch.nn.Parameter(weight, requires_grad=False)
             del layer.weight_scale
             return

@@ -7,6 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm_ascend.quantization import hif4_active, hif4_format
 from vllm_ascend.quantization.hif4_format import (
     dequantize_hif4_linear_into,
     dequantize_hif4_weight,
@@ -67,11 +68,14 @@ def test_a3_shared_projection_decodes_once(runtime, monkeypatch, projection):
     expected = dequantize_hif4_weight(layer.weight, layer.weight_scale)
     calls = []
 
-    def record(*args):
-        calls.append(args[-1].data_ptr())
-        dequantize_hif4_linear_into(*args)
+    decode = hif4_active._A3TileDecoder.__call__
 
-    monkeypatch.setattr(schemes, "dequantize_hif4_linear_into", record)
+    def record(self, weight, scale, **kwargs):
+        calls.append((id(self), weight.shape[0]))
+        return decode(self, weight, scale, **kwargs)
+
+    monkeypatch.setattr(hif4_format, "HIF4_DECODE_TILE_ELEMENTS", 2 * 128)
+    monkeypatch.setattr(hif4_active._A3TileDecoder, "__call__", record)
     scheme.process_weights_after_loading(layer)
     first = layer.weight
     assert first.dtype == torch.bfloat16 and not first.requires_grad
@@ -85,7 +89,9 @@ def test_a3_shared_projection_decodes_once(runtime, monkeypatch, projection):
         bias = torch.randn(5).bfloat16() if tokens == 1 else None
         actual = scheme.apply(layer, x, bias)
         assert torch.equal(actual.view(torch.int16), F.linear(x, expected, bias).view(torch.int16))
-    assert layer.weight is first and calls == [first.data_ptr()] and not pools
+    assert layer.weight is first and not pools
+    assert [rows for _, rows in calls] == [2, 2, 1]
+    assert len({decoder for decoder, _ in calls}) == 1
 
 
 @pytest.mark.parametrize(
@@ -100,6 +106,11 @@ def test_a3_shared_projection_decodes_once(runtime, monkeypatch, projection):
 )
 def test_only_a3_shared_projections_leave_packed_path(runtime, monkeypatch, a3, suffix):
     pools, _ = runtime
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Only A3 resident shared projections may construct lookup tables")
+
+    monkeypatch.setattr(hif4_active, "_A3TileDecoder", forbidden)
     config = SimpleNamespace(hif4_weights=True, mxfp8_linear=a3)
     monkeypatch.setattr(schemes, "get_ascend_config", lambda: SimpleNamespace(quantization_simulation_config=config))
     scheme = schemes.AscendW4A4HiF4PseudoQuantLinearMethod()
@@ -122,10 +133,15 @@ def test_a3_shared_decode_failure_keeps_original_parameters(runtime, monkeypatch
     layer.prefix = "model.layers.1.block_sparse_moe.shared_experts.down_proj"
     weight, scale = layer.weight, layer.weight_scale
 
-    def fail(*args):
-        raise RuntimeError("injected shared decode failure")
+    decode = hif4_active._A3TileDecoder.__call__
 
-    monkeypatch.setattr(schemes, "dequantize_hif4_linear_into", fail)
+    def fail_second_tile(self, tile, fields, **kwargs):
+        if tile.storage_offset() != 0:
+            raise RuntimeError("injected shared decode failure")
+        return decode(self, tile, fields, **kwargs)
+
+    monkeypatch.setattr(hif4_format, "HIF4_DECODE_TILE_ELEMENTS", 2 * 128)
+    monkeypatch.setattr(hif4_active._A3TileDecoder, "__call__", fail_second_tile)
     with pytest.raises(RuntimeError, match="injected shared"):
         scheme.process_weights_after_loading(layer)
     assert layer.weight is weight and layer.weight_scale is scale
