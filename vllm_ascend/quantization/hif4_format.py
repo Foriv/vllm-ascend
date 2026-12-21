@@ -250,7 +250,13 @@ def dequantize_hif4_weight_stack(
     return resolved.transpose(1, 2)
 
 
-def dequantize_hif4_linear_into(packed_weight: torch.Tensor, packed_scale: torch.Tensor, out: torch.Tensor) -> None:
+def dequantize_hif4_linear_into(
+    packed_weight: torch.Tensor,
+    packed_scale: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    decode_tile: Callable[..., torch.Tensor] | None = None,
+) -> None:
     """Fill reusable [out, in] BF16 storage with bounded row intermediates."""
     if packed_weight.ndim != 2 or packed_scale.ndim != 2:
         raise ValueError("HiF4 linear weights and scales must be matrices")
@@ -265,10 +271,16 @@ def dequantize_hif4_linear_into(packed_weight: torch.Tensor, packed_scale: torch
     if packed_scale.shape != (shape[0], shape[1] // HIF4_BLOCK_SIZE) or packed_scale.device != out.device:
         raise ValueError("HiF4 linear scale shape/device does not match its weight")
     # Bound temporary FP32 tensors even for large shared-expert projections.
+    if decode_tile is None:
+        decode_tile = dequantize_hif4_weight
     rows_per_chunk = max(1, HIF4_DECODE_TILE_ELEMENTS // max(1, shape[1]))
     for start in range(0, shape[0], rows_per_chunk):
         stop = min(start + rows_per_chunk, shape[0])
-        out[start:stop].copy_(dequantize_hif4_weight(packed_weight[start:stop], packed_scale[start:stop]))
+        out[start:stop].copy_(
+            decode_tile(
+                packed_weight[start:stop], packed_scale[start:stop], block_size=HIF4_BLOCK_SIZE, dtype=out.dtype
+            )
+        )
 
 
 __all__ = [
