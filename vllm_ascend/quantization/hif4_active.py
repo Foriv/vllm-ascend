@@ -38,7 +38,13 @@ class _A3TileDecoder:
         self.factors = (1 + ((byte[:, None] >> bits) & 1).float()).to(device)
 
     def __call__(
-        self, weight: torch.Tensor, scale: torch.Tensor, *, block_size: int, dtype: torch.dtype
+        self,
+        weight: torch.Tensor,
+        scale: torch.Tensor,
+        *,
+        block_size: int,
+        dtype: torch.dtype,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if block_size != HIF4_BLOCK_SIZE or weight.dtype != torch.uint8 or scale.dtype != torch.float32:
             raise ValueError("A3 HiF4 expects packed bytes and FP32 metadata for 64-value blocks")
@@ -56,6 +62,12 @@ class _A3TileDecoder:
         # E6M2 and the powers of two are exact in BF16. Multiplying by
         # n/4 (n <= 7) needs at most six significant bits (7 * 7 <= 49).
         scales = factors.reshape(-1, 16, 1).bfloat16()
+        if out is not None:
+            # Split K without flattening the transposed expert/row strides.
+            # view guarantees we write the caller's storage, even for partial tiles.
+            target = out.view(*out.shape[:2], -1, 16, 4)
+            torch.mul(signed.view_as(target), scales.view(*target.shape[:-1], 1), out=target)
+            return out
         # index_select owns a fresh buffer, independent of both LUT and checkpoint.
         signed.mul_(scales)
         return signed.reshape(weight.shape[0], weight.shape[1] * HIF4_MANTISSA_PER_BYTE).to(dtype)
@@ -99,7 +111,7 @@ def _decode_active(
     if ids.numel() == packed.shape[0]:
         if outputs is not None:
             packed, scales = packed[:, outputs], scales[:, outputs]
-        dequantize_hif4_weight_stack(packed, scales, out=out, decode_tile=decoder, tile_elements=_A3_TILE_ELEMENTS)
+        dequantize_hif4_weight_stack(packed, scales, out=out, decode_into=decoder, tile_elements=_A3_TILE_ELEMENTS)
         return
     # View metadata as integers before gathering. Valid bit containers can
     # look like NaNs, and their payload must survive expert selection.
@@ -115,7 +127,7 @@ def _decode_active(
             codes,
             fields,
             out=out[start : start + selected.numel()],
-            decode_tile=decoder,
+            decode_into=decoder,
             tile_elements=_A3_TILE_ELEMENTS,
         )
 

@@ -403,3 +403,22 @@ def test_eager_dispatch_keeps_router_metadata_and_packed_parameters(simulation, 
     assert seen[0]["topk_weights"] is probs and seen[0]["topk_ids"] is ids
     assert seen[0]["layer"] is layer and layer.w13_weight is packed
     assert not pools["moe_active"].buffers
+
+
+@pytest.mark.parametrize("tile_rows", [7, 32])
+def test_direct_tiles_write_only_their_workspace_and_preserve_lut(tile_rows):
+    decoder = active._A3TileDecoder(torch.device("cpu"))
+    tables = [decoder.pairs, decoder.l1, decoder.factors]
+    packed = torch.arange(3 * 16 * 64).byte().view(3, 16, 64)
+    scales = torch.arange(3 * 16 * 2, dtype=torch.int32).view(3, 16, 2) | 0x7FC0FF00
+    inputs = [*tables, packed, scales]
+    before = [x.clone() for x in inputs]
+    workspace = torch.full((5, 128, 16), 99, dtype=torch.bfloat16)
+    ref = dequantize_hif4_weight_stack(packed, scales.view(torch.float32))
+    actual = dequantize_hif4_weight_stack(
+        packed, scales.view(torch.float32), out=workspace[1:4], decode_into=decoder, tile_elements=tile_rows * 128
+    )
+    assert actual.data_ptr() == workspace[1].data_ptr()
+    assert torch.equal(actual.view(torch.int16), ref.view(torch.int16))
+    assert torch.all(workspace[[0, 4]] == 99)
+    assert all(torch.equal(x, y) for x, y in zip(inputs, before))

@@ -182,6 +182,7 @@ def dequantize_hif4_weight_stack(
     out: torch.Tensor | None = None,
     *,
     decode_tile: Callable[..., torch.Tensor] | None = None,
+    decode_into: Callable[..., torch.Tensor] | None = None,
     tile_elements: int | None = None,
 ) -> torch.Tensor:
     """逐专家还原 MoE 的 fused 权重栈 ``[E, out, in // 2] -> [E, out, in]``。
@@ -229,6 +230,8 @@ def dequantize_hif4_weight_stack(
     elif tile_elements <= 0:
         raise ValueError("HiF4 tile_elements must be positive")
     rows_per_tile = max(1, tile_elements // in_features)
+    if decode_into is not None and decode_tile is not None:
+        raise ValueError("Specify only one tile decoder")
     if decode_tile is None:
         decode_tile = dequantize_hif4_weight
     experts_per_tile = max(1, rows_per_tile // max(1, out_features))
@@ -238,6 +241,15 @@ def dequantize_hif4_weight_stack(
             stop_row = min(row + rows_per_tile, out_features)
             weight_tile = packed_weight[expert:stop_expert, row:stop_row].to(target_device)
             scale_tile = packed_scale[expert:stop_expert, row:stop_row].to(target_device)
+            if decode_into is not None:
+                decode_into(
+                    weight_tile.reshape(-1, packed_in),
+                    scale_tile.reshape(-1, packed_scale.shape[2]),
+                    block_size=block_size,
+                    dtype=dtype,
+                    out=resolved[expert:stop_expert, :, row:stop_row].transpose(1, 2),
+                )
+                continue
             decoded = decode_tile(
                 weight_tile.reshape(-1, packed_in),
                 scale_tile.reshape(-1, packed_scale.shape[2]),
