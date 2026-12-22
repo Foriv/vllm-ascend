@@ -55,8 +55,10 @@ class _A3TileDecoder:
         factors = l1.reshape(-1, 1, 1) * l2.reshape(-1, 8, 1) * l3.reshape(-1, 8, 2)
         # E6M2 and the powers of two are exact in BF16. Multiplying by
         # n/4 (n <= 7) needs at most six significant bits (7 * 7 <= 49).
-        decoded = signed * factors.reshape(-1, 16, 1).bfloat16()
-        return decoded.reshape(weight.shape[0], weight.shape[1] * HIF4_MANTISSA_PER_BYTE).to(dtype)
+        scales = factors.reshape(-1, 16, 1).bfloat16()
+        # index_select owns a fresh buffer, independent of both LUT and checkpoint.
+        signed.mul_(scales)
+        return signed.reshape(weight.shape[0], weight.shape[1] * HIF4_MANTISSA_PER_BYTE).to(dtype)
 
 
 def _active_groups(
