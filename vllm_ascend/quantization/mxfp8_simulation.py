@@ -3,6 +3,8 @@
 
 """Torch-only E4M3FN arithmetic for A3 MXFP8 Linear and DSA KV simulation."""
 
+from functools import lru_cache
+
 import torch
 import torch.nn.functional as F
 
@@ -25,6 +27,13 @@ def _power_of_two(exponent: torch.Tensor, shift: int | torch.Tensor = _FP32_MANT
     return ((exponent + _E8M0_BIAS) << shift).view(torch.float32)
 
 
+@lru_cache(maxsize=1)
+def _weight_lookup(device: torch.device) -> torch.Tensor:
+    """One read-only FP32 table for the worker's current loading device."""
+    raw = torch.arange(256, device="cpu", dtype=torch.uint8)
+    return raw.view(torch.float8_e4m3fn).float().to(device, non_blocking=False)
+
+
 def dequantize_mxfp8_weight(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Decode [out, in] E4M3FN bytes with one biased E8M0 byte per row and K block."""
     if weight.ndim != 2 or weight.dtype not in (torch.uint8, torch.float8_e4m3fn):
@@ -36,7 +45,7 @@ def dequantize_mxfp8_weight(weight: torch.Tensor, scale: torch.Tensor) -> torch.
 
     # Only the 256-entry table uses the CPU FP8 codec. On A3 the checkpoint
     # travels as bytes, including signed zero and negative E4M3FN values.
-    table = torch.arange(256, device="cpu", dtype=torch.uint8).view(torch.float8_e4m3fn).float().to(weight.device)
+    table = _weight_lookup(weight.device)
     result = torch.empty_like(weight, dtype=torch.bfloat16, memory_format=torch.contiguous_format)
     tile_rows = max(1, _DECODE_TILE_ELEMENTS // width)
     for start in range(0, rows, tile_rows):
@@ -51,8 +60,11 @@ def dequantize_mxfp8_weight(weight: torch.Tensor, scale: torch.Tensor) -> torch.
         if width % MXFP8_GROUP_SIZE:
             values = F.pad(values, (0, groups * MXFP8_GROUP_SIZE - width))
         blocks = values.unflatten(-1, (groups, MXFP8_GROUP_SIZE))
-        decoded = torch.where((codes == 0).unsqueeze(-1), blocks * 0.5, blocks) * factors.unsqueeze(-1)
-        result[tile].copy_(decoded.flatten(-2)[:, :width])
+        # Keep the half-step separate for code zero (2**-127). Both
+        # multipliers are per group and only the private lookup is mutated.
+        half_step = torch.where(codes == 0, 0.5, 1.0)
+        blocks.mul_(half_step.unsqueeze(-1)).mul_(factors.unsqueeze(-1))
+        result[tile].copy_(blocks.flatten(-2)[:, :width])
     return result
 
 

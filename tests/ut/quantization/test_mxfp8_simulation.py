@@ -81,3 +81,17 @@ def test_empty_and_invalid_inputs():
         mx.dequantize_mxfp8_weight(torch.zeros(2, 33, dtype=torch.uint8), torch.zeros(2, 1, dtype=torch.uint8))
     with pytest.raises(ValueError, match="E4M3"):
         mx.dequantize_mxfp8_weight(torch.zeros(2, 32), torch.ones(2, 1, dtype=torch.uint8))
+
+
+def test_weight_lookup_and_checkpoint_do_not_alias_results():
+    raw = torch.arange(256).byte().reshape(4, 64)
+    scale = torch.tensor([[0, 127], [128, 255], [254, 0], [127, 1]], dtype=torch.uint8)
+    saved = raw.clone(), scale.clone()
+    table = mx._weight_lookup(raw.device)
+    first = mx.dequantize_mxfp8_weight(raw, scale)
+    expected = first.view(torch.int16).clone()
+    first.zero_()
+    second = mx.dequantize_mxfp8_weight(raw, scale)
+    assert torch.equal(second.view(torch.int16), expected)
+    assert table is mx._weight_lookup(raw.device)
+    assert torch.equal(raw, saved[0]) and torch.equal(scale, saved[1])
