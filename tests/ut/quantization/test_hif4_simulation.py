@@ -159,3 +159,14 @@ def test_reused_function_preserves_padding_shape_and_dtype(dtype, width):
     assert result.shape == x.shape and result.dtype == x.dtype and result.device == x.device
     padded = torch.nn.functional.pad(x, (0, (-width) % 64))
     torch.testing.assert_close(result, fake_quant_hif4(padded)[..., :width], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width", [64, 128, 256])
+def test_a3_scratch_preserves_activation_bits_and_input(width):
+    raw = torch.arange(65536).short().reshape(width, -1).T
+    x = raw.view(torch.bfloat16)
+    before = raw.clone()
+    expected = fake_quant_hif4_activation(x)
+    actual = fake_quant_hif4_activation(x, reuse_scratch=True)
+    assert torch.equal(raw, before)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))

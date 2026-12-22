@@ -415,6 +415,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
         ascend_config = get_ascend_config()
         self.simulate_hif4 = ascend_config.quantization_simulation_config.indexer_hif4 is True
+        self._a3_hif4_scratch = self.simulate_hif4 and ascend_config.quantization_simulation_config.mxfp8_linear is True
         if self.simulate_hif4 and (type(self) is not AscendSFAIndexerBackend or self.head_dim != 128):
             raise ValueError("HiF4 simulation requires the base Kimi indexer backend with head_dim=128.")
         self.enable_sparse_li_c8 = not self.simulate_hif4 and ascend_config.is_sparse_li_c8_layer(self.k_cache.prefix)
@@ -967,7 +968,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     def _simulate_hif4_tensor(self, x: torch.Tensor) -> torch.Tensor:
         assert self.q_hadamard is not None
-        return fake_quant_hif4_activation(x @ self.q_hadamard)
+        rotated = x @ self.q_hadamard
+        if getattr(self, "_a3_hif4_scratch", False):
+            return fake_quant_hif4_activation(rotated, reuse_scratch=True)
+        return fake_quant_hif4_activation(rotated)
 
     def _forward_qk(
         self,

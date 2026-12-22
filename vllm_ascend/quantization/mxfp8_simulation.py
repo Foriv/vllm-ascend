@@ -18,6 +18,9 @@ _E4M3_MANTISSA_BITS = 3
 _E4M3_MIN_STEP_EXP = -9
 _E4M3_MAX = 448.0
 _FP32_MANTISSA_BITS = 23
+_FP32_EXPONENT_MASK = 0x7F800000
+_E4M3_STEP_OFFSET = _E4M3_MANTISSA_BITS << _FP32_MANTISSA_BITS
+_E4M3_MIN_STEP_BITS = (_E8M0_BIAS + _E4M3_MIN_STEP_EXP) << _FP32_MANTISSA_BITS
 # Bound temporary FP32 values and gather indices when decoding wide projections.
 _DECODE_TILE_ELEMENTS = 1 << 20
 
@@ -68,12 +71,14 @@ def dequantize_mxfp8_weight(weight: torch.Tensor, scale: torch.Tensor) -> torch.
     return result
 
 
-def _round_e4m3fn(normalized: torch.Tensor, shift: int | torch.Tensor) -> torch.Tensor:
+def _round_e4m3fn(normalized: torch.Tensor) -> torch.Tensor:
     """Round normalized FP32 values to the E4M3FN grid, including subnormals."""
-    exponent = ((normalized.view(torch.int32) >> shift) & 0xFF) - _E8M0_BIAS
-    step = _power_of_two((exponent - _E4M3_MANTISSA_BITS).clamp_min(_E4M3_MIN_STEP_EXP), shift)
-    rounded = torch.round(normalized / step) * step
-    return rounded.clamp(-_E4M3_MAX, _E4M3_MAX)
+    # Keep biased exponents in place. Subtracting three exponent units
+    # constructs the spacing directly, including the minimum subnormal step.
+    bits = normalized.view(torch.int32) & _FP32_EXPONENT_MASK
+    step = bits.sub_(_E4M3_STEP_OFFSET).clamp_min_(_E4M3_MIN_STEP_BITS).view(torch.float32)
+    # Both callers pass a private FP32 temporary, never the input or cache.
+    return normalized.div_(step).round_().mul_(step).clamp_(-_E4M3_MAX, _E4M3_MAX)
 
 
 def fake_quant_dsa_fp8_kv(x: torch.Tensor, tile_size: int) -> torch.Tensor:
@@ -98,10 +103,7 @@ def fake_quant_dsa_fp8_kv(x: torch.Tensor, tile_size: int) -> torch.Tensor:
     scale_hi = scale.bfloat16().float()
     residual = (blocks - estimate * scale_hi) - estimate * (scale - scale_hi)
     normalized = estimate + residual / scale
-    shift: int | torch.Tensor = _FP32_MANTISSA_BITS
-    if x.device.type == "npu" and torch.npu.is_current_stream_capturing():
-        shift = hif4_shift_amount(normalized.view(torch.int32), _FP32_MANTISSA_BITS)
-    return (_round_e4m3fn(normalized, shift) * scale).flatten(-2).bfloat16()
+    return _round_e4m3fn(normalized).mul_(scale).flatten(-2).bfloat16()
 
 
 def fake_quant_mxfp8_activation(x: torch.Tensor) -> torch.Tensor:
@@ -128,8 +130,8 @@ def fake_quant_mxfp8_activation(x: torch.Tensor) -> torch.Tensor:
     inverse = _power_of_two(-shared, shift)
     # Compute spacing *after* normalization: a BF16 subnormal can be a
     # normal E4M3FN value when scaled by 2**127.
-    normalized = blocks * inverse
-    restored = _round_e4m3fn(normalized, shift) / inverse
+    normalized = blocks.mul_(inverse)
+    restored = _round_e4m3fn(normalized).div_(inverse)
     # A nonfinite maximum invalidates its shared scale only.
-    restored = restored.masked_fill(max_exp == _E8M0_NAN - _E8M0_BIAS, float("nan"))
+    restored.masked_fill_(max_exp == _E8M0_NAN - _E8M0_BIAS, float("nan"))
     return restored.flatten(-2)[..., :width].to(torch.bfloat16)

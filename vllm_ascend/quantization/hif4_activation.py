@@ -36,11 +36,13 @@ def _e6m2_rounding_step(base: torch.Tensor) -> torch.Tensor:
     return step_bits.view(torch.float32)
 
 
-def fake_quant_hif4(x):
+def fake_quant_hif4(x, *, reuse_scratch: bool = False):
     pad = (-x.shape[-1]) % 64
-    blocks = F.pad(x.float(), (0, pad)).unflatten(-1, (-1, 64))
+    values = x.float() if reuse_scratch and not pad else F.pad(x.float(), (0, pad))
+    blocks = values.unflatten(-1, (-1, 64))
     blocks = blocks.unflatten(-1, (8, 2, 4))
-    peak4 = blocks.abs().amax(dim=-1, keepdim=True)
+    magnitude = blocks.abs() if reuse_scratch else None
+    peak4 = (magnitude if magnitude is not None else blocks.abs()).amax(dim=-1, keepdim=True)
     peak8 = peak4.amax(dim=-2, keepdim=True)
     peak64 = peak8.amax(dim=-3, keepdim=True)
 
@@ -54,6 +56,14 @@ def fake_quant_hif4(x):
 
     scale8 = torch.where(peak8 * reciprocal >= 4.0, 2.0, 1.0)
     scale4 = torch.where(peak4 * reciprocal / scale8 >= 2.0, 2.0, 1.0)
+    if magnitude is not None:
+        # The two flags are powers of two. Combine them once per four
+        # values, preserving the original reciprocal and half-up rounding.
+        flags = scale8 * scale4
+        units = magnitude.mul_(reciprocal).div_(flags).mul_(4.0)
+        mantissa = units.add_(0.5).floor_().clamp_(max=7.0).mul_(0.25)
+        restored = mantissa.mul_(blocks.sign()).mul_(base).mul_(flags)
+        return restored.flatten(-4)[..., : x.shape[-1]].to(x.dtype)
     units = blocks.abs() * reciprocal / scale8 / scale4 * 4.0
     mantissa = torch.floor(units + 0.5).clamp(max=7.0) * 0.25
     restored = blocks.sign() * mantissa * base * scale8 * scale4
@@ -67,8 +77,8 @@ def _check_activation(x: torch.Tensor) -> None:
         raise ValueError("HiF4 activation simulation requires rank >= 2 and last dimension divisible by 64")
 
 
-def fake_quant_hif4_activation(x: torch.Tensor) -> torch.Tensor:
+def fake_quant_hif4_activation(x: torch.Tensor, *, reuse_scratch: bool = False) -> torch.Tensor:
     _check_activation(x)
     if x.numel() == 0:
         return x
-    return fake_quant_hif4(x)
+    return fake_quant_hif4(x, reuse_scratch=reuse_scratch)
